@@ -193,17 +193,55 @@ async def bot_loop(args):
             )
             page = await ctx.new_page()
 
+            # ── Block ads & trackers ─────────────────────────────────────────
+            AD_PATTERNS = [
+                "*://*.doubleclick.net/**", "*://*.googlesyndication.com/**",
+                "*://*.googletagmanager.com/**", "*://*.googletagservices.com/**",
+                "*://*.google-analytics.com/**", "*://*.adnxs.com/**",
+                "*://*.adsrvr.org/**", "*://*.advertising.com/**",
+                "*://*.adbrite.com/**", "*://*.adform.net/**",
+                "*://*.adroll.com/**", "*://*.moatads.com/**",
+                "*://*.outbrain.com/**", "*://*.taboola.com/**",
+                "*://*.ads.yahoo.com/**", "*://*.amazon-adsystem.com/**",
+                "*://*.scorecardresearch.com/**", "*://*.quantserve.com/**",
+                "*://*.rubiconproject.com/**", "*://*.pubmatic.com/**",
+                "*://*.openx.net/**", "*://*.casalemedia.com/**",
+                "*://*.criteo.com/**", "*://*.creativecdn.com/**",
+                "*://*.serving-sys.com/**", "*://*.unity3d.com/ads/**",
+                "*://*.unityads.unity3d.com/**",
+            ]
+            async def _block_ads(route):
+                await route.abort()
+            for pattern in AD_PATTERNS:
+                await page.route(pattern, _block_ads)
+            print("[bot] Ad blocker active")
+
             # ── Load agar.io ────────────────────────────────────────────────
             try:
-                await page.goto("https://agar.io", wait_until="domcontentloaded", timeout=20000)
+                await page.goto("https://agar.io", wait_until="domcontentloaded", timeout=30000)
             except Exception as e:
                 print(f"[bot] Load error: {e}")
                 await ctx.close()
                 await asyncio.sleep(5)
                 continue
 
-            await asyncio.sleep(2)
-            await page.evaluate(_INJECT_JS)
+            # Wait for page to settle and handle any redirects
+            await asyncio.sleep(3)
+
+            # Check page didn't crash / redirect away
+            try:
+                current_url = page.url
+                print(f"[bot] Page URL: {current_url}")
+            except Exception:
+                print("[bot] Page crashed on load, retrying…")
+                await ctx.close()
+                await asyncio.sleep(3)
+                continue
+
+            try:
+                await page.evaluate(_INJECT_JS)
+            except Exception:
+                pass
 
             # ── Enter nickname and click Play ────────────────────────────────
             try:
@@ -219,26 +257,37 @@ async def bot_loop(args):
                 await page.click('button:has-text("Play")', timeout=5000)
                 print("[bot] Clicked Play")
             except Exception:
-                await page.keyboard.press("Enter")
-
-            # ── Wait for ad to finish (up to 40 s) ──────────────────────────
-            print("[bot] Waiting for ad…")
-            await push({"status": "Waiting for ad (up to 30s)…", "ep": ep})
-            ad_start = time.time()
-            while time.time() - ad_start < 42:
                 try:
-                    skip = await page.query_selector('[class*="skip"],[id*="skip"]')
-                    if skip:
+                    await page.keyboard.press("Enter")
+                except Exception:
+                    pass
+
+            # ── Wait for ad / lobby screen (up to 45 s) ──────────────────────────
+            print("[bot] Waiting for game to start…")
+            await push({"status": "Waiting for game to start…", "ep": ep})
+            ad_start = time.time()
+            while time.time() - ad_start < 45:
+                # Check page is still alive
+                try:
+                    _ = page.url
+                except Exception:
+                    print("[bot] Page closed during ad wait, retrying episode…")
+                    break
+
+                try:
+                    skip = await page.query_selector('[class*="skip"],[id*="skip"],[id*="Skip"],[class*="Skip"]')
+                    if skip and await skip.is_visible():
                         await skip.click()
                         print("[bot] Skipped ad")
+                        await asyncio.sleep(1)
                         break
                 except Exception:
                     pass
-                # Send a screenshot so the user can watch the ad countdown
+
                 try:
                     ss = await page.screenshot(type="jpeg", quality=60)
                     await push({"img": base64.b64encode(ss).decode(),
-                                "status": f"Ad playing… ({int(time.time()-ad_start)}s)",
+                                "status": f"Starting… ({int(time.time()-ad_start)}s)",
                                 "ep": ep, "step": 0, "mass": 0})
                 except Exception:
                     pass
@@ -255,6 +304,13 @@ async def bot_loop(args):
             # ── Game loop ────────────────────────────────────────────────────
             print("[bot] In game — playing…")
             await push({"status": "Playing!", "ep": ep})
+            try:
+                _ = page.url  # confirm page is alive before entering game loop
+            except Exception:
+                print("[bot] Page not alive before game loop, retrying…")
+                await ctx.close()
+                await asyncio.sleep(2)
+                continue
 
             prev_mass = 10.0
             step = 0
@@ -262,6 +318,13 @@ async def bot_loop(args):
 
             while True:
                 step += 1
+
+                # Check page is still alive
+                try:
+                    _ = page.url
+                except Exception:
+                    print(f"[bot] Page closed mid-game at step {step}, ending episode")
+                    break
 
                 # Reload model periodically
                 if time.time() - last_reload > 20.0 and model_path.exists():
