@@ -58,8 +58,8 @@ TIERS = [
 ]
 INSTANT_DEATH = 150
 STRUGGLING    = 400
-GOOD          = 700
-MASS_GOOD     = 50.0
+GOOD          = 400   # lowered: avg_mass > 1000 is proof of real skill
+MASS_GOOD     = 1000.0  # 1000+ mass = genuinely playing well
 
 AD_PATTERNS = [
     "*://*.doubleclick.net/**", "*://*.googlesyndication.com/**",
@@ -281,8 +281,9 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
         except Exception:
             pass
 
-        await asyncio.sleep(1)
+        await asyncio.sleep(2)  # let game fully start before we check death
         print(f"[loop] Ep {ep_num} in game, playing…")
+        grace_steps = 15  # don't check for death in first N steps
 
         # ── Game loop ─────────────────────────────────────────────────────────
         while step < max_steps:
@@ -389,18 +390,19 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                 "status": f"Cycle {cycle} · Ep {ep_num}/{total_eps} · step {step}",
             })
 
-            # Death detection
-            try:
-                cont = await page.query_selector('button:has-text("Continue")')
-                if cont and await cont.is_visible():
-                    dead_frames += 1
-                    if dead_frames >= 3:
-                        print(f"[loop] Ep {ep_num} died at step {step} (mass={peak_mass:.1f})")
-                        break
-                else:
+            # Death detection (skip first grace_steps to avoid stale Continue button)
+            if step > grace_steps:
+                try:
+                    cont = await page.query_selector('button:has-text("Continue")')
+                    if cont and await cont.is_visible():
+                        dead_frames += 1
+                        if dead_frames >= 3:
+                            print(f"[loop] Ep {ep_num} died at step {step} (mass={peak_mass:.1f})")
+                            break
+                    else:
+                        dead_frames = 0
+                except Exception:
                     dead_frames = 0
-            except Exception:
-                dead_frames = 0
 
             await asyncio.sleep(0.10)
 
