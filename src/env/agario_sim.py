@@ -249,6 +249,29 @@ class AgarIOEnv(gym.Env):
         # Small survival bonus
         reward += 0.001
 
+        # --- Bonus: eating a bot ---
+        # Scaled by how big the eaten bot was relative to us — more reward for punching up
+        if eaten_bot_count > 0 and not died:
+            reward += 0.5 * eaten_bot_count
+
+        # --- Penalty: proximity to threats (cells bigger than player) ---
+        if not died and self.player_cells:
+            cx = sum(pc.x for pc in self.player_cells) / len(self.player_cells)
+            cy = sum(pc.y for pc in self.player_cells) / len(self.player_cells)
+            for bot in self.bots:
+                if bot.mass <= 0:
+                    continue
+                mass_ratio = bot.mass / max(cur_mass, 1.0)
+                if mass_ratio > 1.25:  # bot is bigger than us (can eat us)
+                    dist = math.hypot(bot.x - cx, bot.y - cy)
+                    # Danger zone: within 300 units
+                    if dist < 300:
+                        # Penalty scales with: how much bigger they are × how close they are
+                        # Super big bots (mass_ratio > 5) give a massive penalty
+                        closeness = 1.0 - dist / 300.0  # 0..1
+                        size_threat = min(mass_ratio / 2.0, 5.0)  # caps at 5×
+                        reward -= 0.08 * closeness * size_threat
+
         terminated = died
         truncated = self.step_count >= self.max_steps
 

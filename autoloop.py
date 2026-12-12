@@ -314,14 +314,37 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
             peak_mass = max(peak_mass, cur_mass)
             prev_mass = max(cur_mass, 1.0)
 
+            # Build radar data (threats + food relative to player centre)
+            px = pcs[0]["x"] if pcs else W / 2
+            py = pcs[0]["y"] if pcs else H / 2
+            radar_threats, radar_food = [], []
+            for e in state.get("enemies", [])[:10]:
+                dx_r = (e["x"] - px) / 500
+                dy_r = (e["y"] - py) / 500
+                radar_threats.append({"dx": round(dx_r, 3), "dy": round(dy_r, 3),
+                                      "r": round(e.get("r", 10), 1)})
+            for f in state.get("food", [])[:20]:
+                radar_food.append({"dx": round((f["x"] - px) / 500, 3),
+                                   "dy": round((f["y"] - py) / 500, 3)})
+
+            # Closest threat info
+            closest_threat = min(
+                (math.hypot(e["x"] - px, e["y"] - py) for e in state.get("enemies", [])
+                 if e.get("r", 0) > (pcs[0].get("r", 10) if pcs else 10)),
+                default=9999)
+
             # Stream to viewer
             await push({
-                "img":    base64.b64encode(png).decode(),
-                "phase":  "eval",
-                "cycle":  cycle,
-                "ep":     ep_num,
-                "step":   step,
-                "mass":   round(cur_mass, 1),
+                "img":           base64.b64encode(png).decode(),
+                "phase":         "eval",
+                "cycle":         cycle,
+                "ep":            ep_num,
+                "step":          step,
+                "mass":          round(cur_mass, 1),
+                "action":        action,
+                "radar_threats": radar_threats,
+                "radar_food":    radar_food,
+                "closest_threat": round(closest_threat, 0),
                 "status": f"Cycle {cycle} · Ep {ep_num}/{total_eps} · step {step}",
             })
 
@@ -523,25 +546,34 @@ _HTML = """<!DOCTYPE html>
 <title>Agar.io AutoLoop — Live Viewer</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
-  body{background:#0d1117;color:#e6edf3;font-family:'Segoe UI',system-ui,sans-serif;
-       display:flex;flex-direction:column;align-items:center;padding:16px 8px;}
-  h2{font-size:1rem;color:#8b949e;margin-bottom:6px;letter-spacing:.05em;text-align:center}
-  #sb{font-size:.8rem;margin-bottom:6px;height:1.3em;color:#3fb950;text-align:center;max-width:900px}
-  #gf{position:relative;width:100%;max-width:1280px;border:2px solid #30363d;border-radius:8px;
-      overflow:hidden;background:#0d1117;aspect-ratio:16/9}
+  body{background:#0d1117;color:#e6edf3;font-family:'Segoe UI',system-ui,sans-serif;padding:12px 8px;}
+  h2{font-size:.95rem;color:#8b949e;margin-bottom:6px;letter-spacing:.05em;text-align:center}
+  #sb{font-size:.75rem;margin-bottom:6px;color:#3fb950;text-align:center}
+  #wrap{display:flex;gap:12px;justify-content:center;align-items:flex-start;flex-wrap:wrap}
+  #gf{position:relative;flex:1;min-width:300px;max-width:960px;border:2px solid #30363d;
+      border-radius:8px;overflow:hidden;background:#0d1117;aspect-ratio:16/9}
   #gi{width:100%;height:100%;object-fit:cover;display:block}
   #ov{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
-      background:rgba(0,0,0,.75);font-size:1.1rem;color:#8b949e;text-align:center;padding:20px}
-  #hud{display:flex;gap:16px;margin-top:8px;font-size:.8rem;color:#8b949e;flex-wrap:wrap;justify-content:center}
-  #hud b{color:#e6edf3}
-  #log{margin-top:8px;width:100%;max-width:900px;background:#161b22;border:1px solid #30363d;
-       border-radius:6px;padding:8px;font-size:.7rem;color:#8b949e;height:80px;overflow-y:auto;
-       font-family:monospace;display:none}
+      background:rgba(0,0,0,.8);font-size:1rem;color:#8b949e;text-align:center;padding:20px}
+  /* Side panel */
+  #side{display:flex;flex-direction:column;gap:10px;width:220px;flex-shrink:0}
+  .panel{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px}
+  .panel h3{font-size:.7rem;color:#8b949e;text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px}
+  .stat-row{display:flex;justify-content:space-between;font-size:.75rem;margin-bottom:3px}
+  .stat-row b{color:#e6edf3}
+  /* Mass chart */
+  #massChart{width:100%;height:80px;display:block}
+  /* Radar */
+  #radar{width:100%;aspect-ratio:1;display:block}
+  /* Compass */
+  #compass{width:60px;height:60px;margin:0 auto;display:block}
+  /* Log */
+  #log{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:8px;
+       font-size:.65rem;color:#8b949e;height:80px;overflow-y:auto;font-family:monospace;
+       display:none;width:100%;max-width:1200px;margin:8px auto 0}
   .badge{display:inline-block;padding:2px 8px;border-radius:12px;font-size:.7rem;font-weight:600}
-  .eval{background:#1f4f28;color:#3fb950}
-  .training{background:#3d2e06;color:#d29922}
-  .done{background:#1f3a5f;color:#58a6ff}
-  .error{background:#3d1a1a;color:#f85149}
+  .eval{background:#1f4f28;color:#3fb950} .training{background:#3d2e06;color:#d29922}
+  .done{background:#1f3a5f;color:#58a6ff} .error{background:#3d1a1a;color:#f85149}
   .dot{display:inline-block;width:7px;height:7px;border-radius:50%;
        background:#3fb950;margin-right:5px;animation:p 1s infinite}
   @keyframes p{0%,100%{opacity:1}50%{opacity:.3}}
@@ -550,26 +582,160 @@ _HTML = """<!DOCTYPE html>
 <body>
 <h2><span class="dot"></span>Agar.io AutoLoop — Autonomous Training</h2>
 <div id="sb">Connecting…</div>
-<div id="gf">
-  <img id="gi" src="" alt="">
-  <div id="ov">Waiting for first frame…</div>
-</div>
-<div id="hud">
-  <span>Cycle: <b id="cy">—</b></span>
-  <span>Phase: <b id="ph">—</b></span>
-  <span>Tier: <b id="ti">—</b></span>
-  <span>Episode: <b id="ep">—</b></span>
-  <span>Step: <b id="st">—</b></span>
-  <span>Mass: <b id="ma">—</b></span>
-  <span>Avg Steps: <b id="as">—</b></span>
-  <span>Last Decision: <b id="de" style="max-width:300px;display:inline-block">—</b></span>
+<div id="wrap">
+  <!-- Main game view -->
+  <div id="gf">
+    <img id="gi" src="" alt="">
+    <div id="ov">Waiting for first frame…</div>
+  </div>
+  <!-- Side panel -->
+  <div id="side">
+    <!-- Status -->
+    <div class="panel">
+      <h3>Status</h3>
+      <div class="stat-row"><span>Cycle</span><b id="cy">—</b></div>
+      <div class="stat-row"><span>Phase</span><b id="ph">—</b></div>
+      <div class="stat-row"><span>Tier</span><b id="ti">—</b></div>
+      <div class="stat-row"><span>Episode</span><b id="ep">—</b></div>
+      <div class="stat-row"><span>Step</span><b id="st">—</b></div>
+      <div class="stat-row"><span>Mass</span><b id="ma">—</b></div>
+      <div class="stat-row"><span>Closest threat</span><b id="ct">—</b></div>
+      <div class="stat-row"><span>Avg steps</span><b id="as">—</b></div>
+    </div>
+    <!-- Direction compass -->
+    <div class="panel">
+      <h3>Direction</h3>
+      <canvas id="compass" width="80" height="80"></canvas>
+    </div>
+    <!-- Mass chart -->
+    <div class="panel">
+      <h3>Mass over time</h3>
+      <canvas id="massChart" width="200" height="80"></canvas>
+    </div>
+    <!-- Threat radar -->
+    <div class="panel">
+      <h3>Radar  <span style="color:#f85149;font-size:.65rem">■</span> threat  <span style="color:#3fb950;font-size:.65rem">■</span> food</h3>
+      <canvas id="radar" width="200" height="200"></canvas>
+    </div>
+    <!-- Decision -->
+    <div class="panel">
+      <h3>Last decision</h3>
+      <div id="de" style="font-size:.7rem;color:#d29922;word-break:break-word">—</div>
+    </div>
+  </div>
 </div>
 <div id="log"></div>
+
 <script>
-const gi=document.getElementById('gi'), ov=document.getElementById('ov'), sb=document.getElementById('sb');
+const gi=document.getElementById('gi'),ov=document.getElementById('ov'),sb=document.getElementById('sb');
 const log=document.getElementById('log');
 const PHASE_LABELS={eval:'Evaluating',training:'Training',done:'Done',error:'Error'};
 const PHASE_CLASS={eval:'eval',training:'training',done:'done',error:'error'};
+const ACTION_NAMES=['E','ENE','NE','NNE','N','NNW','NW','WNW','W','WSW','SW','SSW','S','SSE','SE','ESE','SPLIT','EJECT'];
+
+// Mass chart data
+const massHistory=[];
+const MAX_MASS_PTS=200;
+
+function drawCompass(action){
+  const c=document.getElementById('compass');
+  const ctx=c.getContext('2d');
+  const cx=c.width/2, cy=c.height/2, r=cx-6;
+  ctx.clearRect(0,0,c.width,c.height);
+  // Background circle
+  ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2);
+  ctx.fillStyle='#0d1117'; ctx.fill();
+  ctx.strokeStyle='#30363d'; ctx.lineWidth=1.5; ctx.stroke();
+  // Tick marks
+  for(let i=0;i<16;i++){
+    const a=(i/16)*Math.PI*2;
+    const x1=cx+Math.cos(a)*(r-4), y1=cy+Math.sin(a)*(r-4);
+    const x2=cx+Math.cos(a)*(r-9), y2=cy+Math.sin(a)*(r-9);
+    ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2);
+    ctx.strokeStyle='#30363d'; ctx.lineWidth=1; ctx.stroke();
+  }
+  if(action===undefined||action>=16){
+    // Show SPLIT/EJECT text
+    ctx.fillStyle='#d29922'; ctx.font='bold 10px sans-serif';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(action===16?'SPLIT':'EJECT',cx,cy);
+    return;
+  }
+  // Direction arrow
+  const angle=(action/16)*Math.PI*2;
+  const ax=cx+Math.cos(angle)*(r-12), ay=cy+Math.sin(angle)*(r-12);
+  ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(ax,ay);
+  ctx.strokeStyle='#3fb950'; ctx.lineWidth=2.5; ctx.stroke();
+  // Arrowhead
+  const headLen=8, headAngle=Math.PI/6;
+  const aDir=Math.atan2(ay-cy,ax-cx);
+  ctx.beginPath();
+  ctx.moveTo(ax,ay);
+  ctx.lineTo(ax-headLen*Math.cos(aDir-headAngle), ay-headLen*Math.sin(aDir-headAngle));
+  ctx.lineTo(ax-headLen*Math.cos(aDir+headAngle), ay-headLen*Math.sin(aDir+headAngle));
+  ctx.closePath(); ctx.fillStyle='#3fb950'; ctx.fill();
+  // Label
+  ctx.fillStyle='#8b949e'; ctx.font='9px sans-serif';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(ACTION_NAMES[action]||'',cx,cy);
+}
+
+function drawMassChart(){
+  const c=document.getElementById('massChart');
+  const ctx=c.getContext('2d'); const W=c.width, H=c.height;
+  ctx.clearRect(0,0,W,H);
+  if(massHistory.length<2) return;
+  const maxM=Math.max(...massHistory,10);
+  ctx.beginPath();
+  massHistory.forEach((m,i)=>{
+    const x=(i/(massHistory.length-1))*W;
+    const y=H-(m/maxM)*(H-4)-2;
+    i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+  });
+  ctx.strokeStyle='#58a6ff'; ctx.lineWidth=1.5; ctx.stroke();
+  // Fill under line
+  ctx.lineTo(W,H); ctx.lineTo(0,H); ctx.closePath();
+  ctx.fillStyle='rgba(88,166,255,0.1)'; ctx.fill();
+  // Max label
+  ctx.fillStyle='#8b949e'; ctx.font='9px sans-serif';
+  ctx.textAlign='right'; ctx.fillText(Math.round(maxM),W-2,10);
+}
+
+function drawRadar(threats, food){
+  const c=document.getElementById('radar');
+  const ctx=c.getContext('2d'); const W=c.width, H=c.height;
+  const cx=W/2, cy=H/2, r=cx-6;
+  ctx.clearRect(0,0,W,H);
+  // Background
+  ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2);
+  ctx.fillStyle='#0d1117'; ctx.fill();
+  ctx.strokeStyle='#30363d'; ctx.lineWidth=1; ctx.stroke();
+  // Range rings
+  [0.33,0.66,1].forEach(f=>{
+    ctx.beginPath(); ctx.arc(cx,cy,r*f,0,Math.PI*2);
+    ctx.strokeStyle='#1c2128'; ctx.lineWidth=1; ctx.stroke();
+  });
+  // Player dot
+  ctx.beginPath(); ctx.arc(cx,cy,5,0,Math.PI*2);
+  ctx.fillStyle='#e6edf3'; ctx.fill();
+  // Food dots
+  (food||[]).forEach(f=>{
+    const x=cx+f.dx*r, y=cy+f.dy*r;
+    if(x<0||x>W||y<0||y>H) return;
+    ctx.beginPath(); ctx.arc(x,y,2,0,Math.PI*2);
+    ctx.fillStyle='#3fb950'; ctx.fill();
+  });
+  // Threat dots
+  (threats||[]).forEach(t=>{
+    const x=cx+t.dx*r, y=cy+t.dy*r;
+    if(x<2||x>W-2||y<2||y>H-2) return;
+    const sz=Math.min(Math.max(t.r/15,3),12);
+    ctx.beginPath(); ctx.arc(x,y,sz,0,Math.PI*2);
+    ctx.fillStyle='rgba(248,81,73,0.7)'; ctx.fill();
+    ctx.strokeStyle='#f85149'; ctx.lineWidth=1; ctx.stroke();
+  });
+}
+
 const ws=new WebSocket(`ws://${location.host}/ws`);
 ws.onopen=()=>{sb.textContent='● Connected'; sb.style.color='#3fb950';};
 ws.onclose=()=>{sb.textContent='○ Disconnected'; sb.style.color='#f85149';};
@@ -581,7 +747,7 @@ ws.onmessage=e=>{
     const lbl=PHASE_LABELS[d.phase]||d.phase;
     const cls=PHASE_CLASS[d.phase]||'eval';
     document.getElementById('ph').innerHTML=`<span class="badge ${cls}">${lbl}</span>`;
-    log.style.display = d.phase==='training' ? 'block' : 'none';
+    log.style.display=d.phase==='training'?'block':'none';
     if(d.phase==='training'){ov.style.display='flex'; ov.textContent='Training in progress…';}
     else if(d.phase==='eval'){ov.style.display='none';}
   }
@@ -589,16 +755,26 @@ ws.onmessage=e=>{
   if(d.tier_label!==undefined) document.getElementById('ti').textContent=d.tier_label;
   if(d.ep!==undefined) document.getElementById('ep').textContent=d.ep;
   if(d.step!==undefined) document.getElementById('st').textContent=d.step;
-  if(d.mass!==undefined) document.getElementById('ma').textContent=d.mass;
+  if(d.mass!==undefined){
+    document.getElementById('ma').textContent=d.mass;
+    massHistory.push(d.mass);
+    if(massHistory.length>MAX_MASS_PTS) massHistory.shift();
+    drawMassChart();
+  }
+  if(d.closest_threat!==undefined)
+    document.getElementById('ct').textContent=d.closest_threat===9999?'none':Math.round(d.closest_threat)+'px';
   if(d.avg_steps!==undefined) document.getElementById('as').textContent=Math.round(d.avg_steps);
   if(d.decision!==undefined) document.getElementById('de').textContent=d.decision;
+  if(d.action!==undefined) drawCompass(d.action);
+  if(d.radar_threats!==undefined||d.radar_food!==undefined)
+    drawRadar(d.radar_threats||[], d.radar_food||[]);
   if(d.train_log){
-    const line=document.createElement('div');
-    line.textContent=d.train_log;
-    log.appendChild(line);
-    log.scrollTop=log.scrollHeight;
+    const line=document.createElement('div'); line.textContent=d.train_log;
+    log.appendChild(line); log.scrollTop=log.scrollHeight;
   }
 };
+// Initial draw
+drawCompass(undefined); drawRadar([],[]);
 setInterval(()=>{if(ws.readyState===1)ws.send('ping');},5000);
 </script>
 </body>
