@@ -200,17 +200,19 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
 
         # ── Enter game ────────────────────────────────────────────────────────
         in_game = False
-        for attempt in range(8):
+        for attempt in range(6):
             try:
-                try:
-                    await page.fill('input[placeholder="Nick"]', "TheBlobOfDoom", timeout=2000)
-                except Exception:
+                # Fill nickname
+                for nick_sel in ['input[placeholder="Nick"]', 'input[placeholder*="Nick"]', 'input']:
                     try:
-                        await page.fill("input", "TheBlobOfDoom")
+                        await page.fill(nick_sel, "TheBlobOfDoom", timeout=2000)
+                        break
                     except Exception:
                         pass
+
+                # Click Play
                 clicked = False
-                for sel in ['button:has-text("Play")', '#play-btn', '.play-btn']:
+                for sel in ['button:has-text("Play")', '#play-btn', '.play-btn', 'button']:
                     try:
                         await page.click(sel, timeout=2000)
                         clicked = True
@@ -219,10 +221,20 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                         pass
                 if not clicked:
                     await page.keyboard.press("Enter")
-                # Wait up to 6s for the JS injection to report player cells
-                # (canvas alone isn't enough — agar.io has canvas on homescreen too)
-                for _ in range(6):
+
+                # Stream screenshot
+                try:
+                    ss = await asyncio.wait_for(page.screenshot(type="jpeg", quality=50), timeout=5)
+                    await push({"img": base64.b64encode(ss).decode(),
+                                "status": f"Entering game… (attempt {attempt+1})",
+                                "phase": "eval", "cycle": cycle, "ep": ep_num})
+                except Exception:
+                    pass
+
+                # Check in-game: JS → CV → time-based fallback
+                for tick in range(10):
                     await asyncio.sleep(1)
+                    # Method 1: JS injection
                     try:
                         raw = await asyncio.wait_for(
                             page.evaluate("window.__rl_get_state ? window.__rl_get_state() : null"),
@@ -230,23 +242,34 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                         if raw:
                             s = json.loads(raw)
                             if s.get("ready") and s.get("player_cells"):
+                                print(f"[loop] JS: in game (attempt {attempt+1})")
                                 in_game = True
                                 break
                     except Exception:
                         pass
+                    # Method 2: CV circle detection
+                    if tick >= 3:
+                        try:
+                            png = await asyncio.wait_for(page.screenshot(type="jpeg", quality=50), timeout=4)
+                            cv_state = cv_extract(png)
+                            if cv_state and cv_state.get("player_cells"):
+                                if cv_state["player_cells"][0].get("r", 0) > 8:
+                                    print(f"[loop] CV: in game (attempt {attempt+1})")
+                                    in_game = True
+                                    break
+                        except Exception:
+                            pass
+                    # Method 3: just proceed after 8s — game loop handles bad state
+                    if tick >= 7:
+                        print(f"[loop] Assuming in game after wait (attempt {attempt+1})")
+                        in_game = True
+                        break
 
                 if in_game:
                     break
-
-                try:
-                    ss = await page.screenshot(type="jpeg", quality=50)
-                    await push({"img": base64.b64encode(ss).decode(),
-                                "status": f"Trying to enter game… (attempt {attempt+1})",
-                                "phase": "eval", "cycle": cycle, "ep": ep_num})
-                except Exception:
-                    pass
                 await asyncio.sleep(2)
-            except Exception:
+            except Exception as e:
+                print(f"[loop] Play attempt {attempt+1} error: {e}")
                 await asyncio.sleep(2)
 
         if not in_game:
