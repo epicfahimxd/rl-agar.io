@@ -272,24 +272,34 @@ async def bot_loop(args):
                         await page.keyboard.press("Enter")
                         print("[bot] Pressed Enter to play")
 
-                    # Wait and check if we're actually in game (canvas visible)
-                    await asyncio.sleep(3)
-                    canvas = await page.query_selector("canvas")
-                    if canvas and await canvas.is_visible():
-                        print("[bot] Canvas detected — in game!")
-                        in_game = True
-                        break
-                    else:
-                        print(f"[bot] Still on play screen, retrying… (attempt {attempt+1}/8)")
-                        # Send screenshot so user can see what's happening
+                    # Wait up to 6s for JS injection to confirm player cells
+                    # (canvas alone isn't reliable — homescreen also has canvas)
+                    for _ in range(6):
+                        await asyncio.sleep(1)
                         try:
-                            ss = await page.screenshot(type="jpeg", quality=60)
-                            await push({"img": base64.b64encode(ss).decode(),
-                                        "status": f"Trying to enter game… (attempt {attempt+1})",
-                                        "ep": ep, "step": 0, "mass": 0})
+                            raw = await page.evaluate(
+                                "window.__rl_get_state ? window.__rl_get_state() : null")
+                            if raw:
+                                s = json.loads(raw)
+                                if s.get("ready") and s.get("player_cells"):
+                                    print("[bot] Player cells detected — in game!")
+                                    in_game = True
+                                    break
                         except Exception:
                             pass
-                        await asyncio.sleep(2)
+
+                    if in_game:
+                        break
+
+                    print(f"[bot] Still on homescreen, retrying… (attempt {attempt+1}/8)")
+                    try:
+                        ss = await page.screenshot(type="jpeg", quality=60)
+                        await push({"img": base64.b64encode(ss).decode(),
+                                    "status": f"Trying to enter game… (attempt {attempt+1})",
+                                    "ep": ep, "step": 0, "mass": 0})
+                    except Exception:
+                        pass
+                    await asyncio.sleep(2)
                 except Exception as e:
                     print(f"[bot] Play attempt error: {e}")
                     await asyncio.sleep(2)

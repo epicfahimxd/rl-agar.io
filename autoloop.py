@@ -219,20 +219,33 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                         pass
                 if not clicked:
                     await page.keyboard.press("Enter")
-                await asyncio.sleep(3)
-                canvas = await page.query_selector("canvas")
-                if canvas and await canvas.is_visible():
-                    in_game = True
-                    break
-                else:
+                # Wait up to 6s for the JS injection to report player cells
+                # (canvas alone isn't enough — agar.io has canvas on homescreen too)
+                for _ in range(6):
+                    await asyncio.sleep(1)
                     try:
-                        ss = await page.screenshot(type="jpeg", quality=50)
-                        await push({"img": base64.b64encode(ss).decode(),
-                                    "status": f"Trying to enter game… (attempt {attempt+1})",
-                                    "phase": "eval", "cycle": cycle, "ep": ep_num})
+                        raw = await asyncio.wait_for(
+                            page.evaluate("window.__rl_get_state ? window.__rl_get_state() : null"),
+                            timeout=3)
+                        if raw:
+                            s = json.loads(raw)
+                            if s.get("ready") and s.get("player_cells"):
+                                in_game = True
+                                break
                     except Exception:
                         pass
-                    await asyncio.sleep(2)
+
+                if in_game:
+                    break
+
+                try:
+                    ss = await page.screenshot(type="jpeg", quality=50)
+                    await push({"img": base64.b64encode(ss).decode(),
+                                "status": f"Trying to enter game… (attempt {attempt+1})",
+                                "phase": "eval", "cycle": cycle, "ep": ep_num})
+                except Exception:
+                    pass
+                await asyncio.sleep(2)
             except Exception:
                 await asyncio.sleep(2)
 
