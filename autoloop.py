@@ -103,6 +103,7 @@ async def ws_ep(ws: WebSocket):
 
 
 async def push(payload: dict):
+    global _clients, _latest
     _latest.update(payload)
     msg = json.dumps(payload)
     dead = set()
@@ -179,6 +180,8 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
     peak_mass = 10.0
     prev_mass = 10.0
     dead_frames = 0
+    # Smooth mouse position (lerp toward target each frame)
+    smooth_x, smooth_y = W // 2, H // 2
 
     try:
         # ── Load agar.io ──────────────────────────────────────────────────────
@@ -200,10 +203,10 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
         for attempt in range(8):
             try:
                 try:
-                    await page.fill('input[placeholder="Nick"]', "AutoLoopBot", timeout=2000)
+                    await page.fill('input[placeholder="Nick"]', "TheBlobOfDoom", timeout=2000)
                 except Exception:
                     try:
-                        await page.fill("input", "AutoLoopBot")
+                        await page.fill("input", "TheBlobOfDoom")
                     except Exception:
                         pass
                 clicked = False
@@ -281,18 +284,23 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                 await asyncio.sleep(0.1)
                 continue
 
-            # Choose action
+            # Choose action — use greedy (argmax) for clean decisive movement
             obs = _state_to_obs(state, prev_mass)
             obs_t = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
             with torch.no_grad():
-                a, _, _ = agent.act(obs_t)
-                action = int(a[0]) if hasattr(a, "__len__") else int(a)
+                action = int(agent.act_greedy(obs_t)[0])
 
-            # Apply action
+            # Apply action with smoothed mouse movement
             try:
                 if action < N_DIR:
                     dx, dy = DIR_VECTORS[action]
-                    await page.mouse.move(int(W/2 + dx*350), int(H/2 + dy*350))
+                    # Target is 200px from centre (smaller = more precise control)
+                    target_x = W / 2 + dx * 200
+                    target_y = H / 2 + dy * 200
+                    # Lerp 50% toward target each frame → smooth curves not snappy jumps
+                    smooth_x = smooth_x + (target_x - smooth_x) * 0.5
+                    smooth_y = smooth_y + (target_y - smooth_y) * 0.5
+                    await page.mouse.move(int(smooth_x), int(smooth_y))
                 elif action == N_DIR:
                     await page.keyboard.press("Space")
                 else:
@@ -574,7 +582,8 @@ ws.onmessage=e=>{
     const cls=PHASE_CLASS[d.phase]||'eval';
     document.getElementById('ph').innerHTML=`<span class="badge ${cls}">${lbl}</span>`;
     log.style.display = d.phase==='training' ? 'block' : 'none';
-    if(d.phase==='training') ov.style.display='flex', ov.textContent='Training in progress…';
+    if(d.phase==='training'){ov.style.display='flex'; ov.textContent='Training in progress…';}
+    else if(d.phase==='eval'){ov.style.display='none';}
   }
   if(d.cycle!==undefined) document.getElementById('cy').textContent=d.cycle;
   if(d.tier_label!==undefined) document.getElementById('ti').textContent=d.tier_label;

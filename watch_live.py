@@ -359,6 +359,7 @@ async def bot_loop(args):
             prev_mass = 10.0
             step = 0
             dead_frames = 0
+            smooth_x, smooth_y = W // 2, H // 2
 
             while True:
                 step += 1
@@ -412,19 +413,18 @@ async def bot_loop(args):
                 obs = _state_to_obs(state, prev_mass)
                 obs_t = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
                 with torch.no_grad():
-                    if args.greedy:
-                        action = int(agent.act_greedy(obs_t)[0])
-                    else:
-                        a, _, _ = agent.act(obs_t)
-                        action = int(a[0]) if hasattr(a, "__len__") else int(a)
+                    # Always greedy — argmax gives clean decisive movement
+                    action = int(agent.act_greedy(obs_t)[0])
 
-                # ── Apply action ──────────────────────────────────────────────
+                # ── Apply action with smooth mouse movement ───────────────────
                 try:
                     if action < N_DIR:
                         dx, dy = DIR_VECTORS[action]
-                        tx = int(W / 2 + dx * 350)
-                        ty = int(H / 2 + dy * 350)
-                        await page.mouse.move(tx, ty)
+                        target_x = W / 2 + dx * 200
+                        target_y = H / 2 + dy * 200
+                        smooth_x = smooth_x + (target_x - smooth_x) * 0.5
+                        smooth_y = smooth_y + (target_y - smooth_y) * 0.5
+                        await page.mouse.move(int(smooth_x), int(smooth_y))
                     elif action == N_DIR:
                         await page.keyboard.press("Space")
                     elif action == N_DIR + 1:
