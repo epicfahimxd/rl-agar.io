@@ -140,6 +140,116 @@ class BotCell:
         self.y = np.clip(self.y + math.sin(self._angle) / norm * speed, self.r, map_size - self.r)
 
 
+class PolicyBot:
+    """
+    Self-play bot: uses a trained PPO agent to choose actions instead of
+    a hand-coded heuristic. Drop-in replacement for BotCell.
+    """
+
+    def __init__(self, x: float, y: float, mass: float, agent, map_size: float,
+                 view_range: float = 800.0):
+        self.x = x
+        self.y = y
+        self.mass = mass
+        self._agent = agent
+        self._map_size = map_size
+        self._view_range = view_range
+
+    @property
+    def r(self):
+        return mass_to_radius(self.mass)
+
+    def _get_obs(self, food: np.ndarray, all_bots: list,
+                 player_cells: list) -> np.ndarray:
+        """Build an observation vector from THIS bot's perspective."""
+        obs = np.zeros(OBS_DIM, dtype=np.float32)
+        idx = 0
+        cx, cy = self.x, self.y
+        total_mass = max(self.mass, 1e-6)
+        vr = self._view_range
+
+        # Own mass
+        obs[idx] = float(np.clip(math.log(total_mass + 1) / math.log(5001), 0, 1))
+        idx += 1
+
+        # Border distances
+        obs[idx]     = float(np.clip(cy / vr, 0, 1))
+        obs[idx + 1] = float(np.clip((self._map_size - cx) / vr, 0, 1))
+        obs[idx + 2] = float(np.clip((self._map_size - cy) / vr, 0, 1))
+        obs[idx + 3] = float(np.clip(cx / vr, 0, 1))
+        idx += 4
+
+        # Nearest food
+        if len(food) > 0:
+            diffs = food[:, :2] - [cx, cy]
+            dists = np.hypot(diffs[:, 0], diffs[:, 1])
+            in_view = dists < vr
+            if in_view.any():
+                visible_food = food[in_view]
+                visible_dists = dists[in_view]
+                k = min(N_FOOD_OBS, len(visible_dists))
+                sorted_idx = np.argpartition(visible_dists, k - 1)[:k]
+                sorted_idx = sorted_idx[np.argsort(visible_dists[sorted_idx])]
+                for i in sorted_idx:
+                    obs[idx]     = float(np.clip(diffs[in_view][i, 0] / vr, -1, 1))
+                    obs[idx + 1] = float(np.clip(diffs[in_view][i, 1] / vr, -1, 1))
+                    obs[idx + 2] = float(np.clip(visible_food[i, 2] / total_mass, 0, 1))
+                    idx += 3
+                    k -= 1
+                    if k == 0:
+                        break
+        idx = 5 + N_FOOD_OBS * 3
+
+        # Threats (player + bigger bots) and targets (smaller bots)
+        threats, targets = [], []
+        for entity in list(player_cells) + [b for b in all_bots if b is not self]:
+            ex = entity.x if hasattr(entity, 'x') else entity.x
+            ey = entity.y if hasattr(entity, 'y') else entity.y
+            em = (entity.mass if hasattr(entity, 'mass')
+                  else sum(pc.mass for pc in [entity]))
+            dist = math.hypot(ex - cx, ey - cy)
+            if dist > vr:
+                continue
+            ratio = em / total_mass
+            entry = (dist, ex - cx, ey - cy, ratio)
+            if em > total_mass * 1.1:
+                threats.append(entry)
+            elif total_mass > em * 1.1:
+                targets.append(entry)
+
+        threats.sort(key=lambda e: e[0])
+        targets.sort(key=lambda e: e[0])
+
+        for i, (_, dx, dy, ratio) in enumerate(threats[:N_THREAT_OBS]):
+            obs[idx + i * 3]     = float(np.clip(dx / vr, -1, 1))
+            obs[idx + i * 3 + 1] = float(np.clip(dy / vr, -1, 1))
+            obs[idx + i * 3 + 2] = float(np.clip(ratio, 0, 5))
+        idx += N_THREAT_OBS * 3
+
+        for i, (_, dx, dy, ratio) in enumerate(targets[:N_TARGET_OBS]):
+            obs[idx + i * 3]     = float(np.clip(dx / vr, -1, 1))
+            obs[idx + i * 3 + 1] = float(np.clip(dy / vr, -1, 1))
+            obs[idx + i * 3 + 2] = float(np.clip(ratio, 0, 1))
+
+        return obs
+
+    def update(self, food: np.ndarray, player_cells: list, map_size: float,
+               all_bots: list = None):
+        """Choose action with the policy and move."""
+        import torch
+        obs = self._get_obs(food, all_bots or [], player_cells)
+        obs_t = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
+        with torch.no_grad():
+            action = int(self._agent.act_greedy(obs_t)[0])
+
+        if action < N_DIR:
+            dx, dy = DIR_VECTORS[action]
+            speed = cell_speed(self.mass)
+            self.x = float(np.clip(self.x + dx * speed, self.r, map_size - self.r))
+            self.y = float(np.clip(self.y + dy * speed, self.r, map_size - self.r))
+        # split/eject not modelled for bots — treat as no-op
+
+
 class AgarIOEnv(gym.Env):
     """
     Agar.io simulation gymnasium environment.
@@ -158,6 +268,8 @@ class AgarIOEnv(gym.Env):
         max_steps: int = 3000,
         view_range: float = 800.0,
         render_mode: Optional[str] = None,
+        self_play_agent=None,   # if set, bots use this policy (self-play)
+        self_play_frac: float = 1.0,  # fraction of bots that use the policy
     ):
         super().__init__()
         self.map_size = map_size
@@ -166,6 +278,8 @@ class AgarIOEnv(gym.Env):
         self.max_steps = max_steps
         self.view_range = view_range
         self.render_mode = render_mode
+        self.self_play_agent = self_play_agent
+        self.self_play_frac = self_play_frac
 
         self.observation_space = spaces.Box(
             low=-1.0, high=1.0, shape=(OBS_DIM,), dtype=np.float32
@@ -192,15 +306,25 @@ class AgarIOEnv(gym.Env):
         cy = self.map_size / 2 + self.np_random.uniform(-200, 200)
         self.player_cells = [PlayerCell(cx, cy, mass=10.0)]
 
-        self.bots = [
-            BotCell(
+        n_policy = int(self.num_bots * self.self_play_frac) if self.self_play_agent else 0
+        n_heuristic = self.num_bots - n_policy
+        self.bots = []
+        for _ in range(n_heuristic):
+            self.bots.append(BotCell(
                 self.np_random.uniform(50, self.map_size - 50),
                 self.np_random.uniform(50, self.map_size - 50),
                 float(self.np_random.uniform(5, 60)),
                 self.np_random,
-            )
-            for _ in range(self.num_bots)
-        ]
+            ))
+        for _ in range(n_policy):
+            self.bots.append(PolicyBot(
+                self.np_random.uniform(50, self.map_size - 50),
+                self.np_random.uniform(50, self.map_size - 50),
+                float(self.np_random.uniform(5, 60)),
+                self.self_play_agent,
+                self.map_size,
+                self.view_range,
+            ))
 
         self._spawn_food(self.num_food)
         self._prev_log_mass = math.log(self._total_player_mass())
@@ -222,7 +346,10 @@ class AgarIOEnv(gym.Env):
 
         # --- Update bots ---
         for bot in self.bots:
-            bot.update(self.food, self.player_cells, self.map_size)
+            if isinstance(bot, PolicyBot):
+                bot.update(self.food, self.player_cells, self.map_size, all_bots=self.bots)
+            else:
+                bot.update(self.food, self.player_cells, self.map_size)
 
         # --- Merge player cells back together ---
         self._try_merge_player_cells()

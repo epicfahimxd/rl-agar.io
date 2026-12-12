@@ -55,16 +55,21 @@ def parse_args():
     p.add_argument("--max-steps", type=int, default=3000, help="Max steps per episode")
     p.add_argument("--device", type=str, default=None, help="cpu / cuda / auto")
     p.add_argument("--sync-envs", action="store_true", help="Use sync vector envs (slower, safer)")
+    p.add_argument("--self-play", action="store_true", help="Bots use trained policy (self-play)")
+    p.add_argument("--self-play-frac", type=float, default=1.0, help="Fraction of bots using policy")
     return p.parse_args()
 
 
-def make_env(map_size, num_food, num_bots, max_ep_steps, seed=0):
+def make_env(map_size, num_food, num_bots, max_ep_steps, seed=0,
+             self_play_agent=None, self_play_frac=1.0):
     def _thunk():
         env = AgarIOEnv(
             map_size=map_size,
             num_food=num_food,
             num_bots=num_bots,
             max_steps=max_ep_steps,
+            self_play_agent=self_play_agent,
+            self_play_frac=self_play_frac,
         )
         env = gym.wrappers.RecordEpisodeStatistics(env)
         env.reset(seed=seed)
@@ -80,9 +85,23 @@ def main():
         device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"[train] device={device}  n_envs={args.n_envs}  total_steps={args.total_steps:,}")
 
+    # --- Self-play agent (loaded before envs so bots can use it) ---
+    # We create a frozen copy of the agent for the bots; it stays fixed
+    # during each training round (bots don't learn, only the main agent does).
+    # The autoloop reloads checkpoints each cycle so bots improve over rounds.
+    sp_agent = None
+    if args.self_play:
+        from src.agents.ppo import PPOAgent as _PPO
+        from pathlib import Path as _Path
+        sp_agent = _PPO(obs_dim=OBS_DIM, action_dim=N_ACTIONS)
+        if args.resume and _Path(args.resume).exists():
+            sp_agent.load(args.resume)
+        print(f"[train] Self-play ON — {int(args.self_play_frac*100)}% of bots use trained policy")
+
     # --- Environments ---
     env_fns = [
-        make_env(args.map_size, args.num_food, args.num_bots, args.max_steps, seed=i)
+        make_env(args.map_size, args.num_food, args.num_bots, args.max_steps, seed=i,
+                 self_play_agent=sp_agent, self_play_frac=args.self_play_frac)
         for i in range(args.n_envs)
     ]
     VecEnvClass = SyncVectorEnv if args.sync_envs else SyncVectorEnv  # AsyncVectorEnv can deadlock in some envs

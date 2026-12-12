@@ -258,9 +258,10 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
             except Exception:
                 break
 
-            # Screenshot
+            # Screenshot (with timeout so a frozen page doesn't hang forever)
             try:
-                png = await page.screenshot(type="jpeg", quality=65)
+                png = await asyncio.wait_for(
+                    page.screenshot(type="jpeg", quality=65), timeout=8)
             except Exception:
                 await asyncio.sleep(0.1)
                 continue
@@ -268,8 +269,9 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
             # State extraction: JS first, CV fallback
             state = None
             try:
-                raw = await page.evaluate(
-                    "window.__rl_get_state ? window.__rl_get_state() : null")
+                raw = await asyncio.wait_for(
+                    page.evaluate("window.__rl_get_state ? window.__rl_get_state() : null"),
+                    timeout=4)
                 if raw:
                     s = json.loads(raw)
                     if s.get("ready") and s.get("player_cells"):
@@ -379,6 +381,8 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
 
 # ── Eval cycle (N episodes) ───────────────────────────────────────────────────
 
+EP_TIMEOUT_SECS = 300  # 5 min hard cap per episode
+
 async def run_eval(model_path: str, n_episodes: int, cycle: int) -> dict:
     from playwright.async_api import async_playwright
     agent = load_agent(model_path)
@@ -390,7 +394,15 @@ async def run_eval(model_path: str, n_episodes: int, cycle: int) -> dict:
             args=["--no-sandbox", "--disable-setuid-sandbox",
                   "--disable-blink-features=AutomationControlled"])
         for ep in range(1, n_episodes + 1):
-            r = await eval_episode(browser, agent, ep, cycle, n_episodes)
+            print(f"[loop] Ep {ep} starting (timeout={EP_TIMEOUT_SECS}s)…")
+            try:
+                r = await asyncio.wait_for(
+                    eval_episode(browser, agent, ep, cycle, n_episodes),
+                    timeout=EP_TIMEOUT_SECS
+                )
+            except asyncio.TimeoutError:
+                print(f"[loop] Ep {ep} TIMED OUT after {EP_TIMEOUT_SECS}s — counting as death")
+                r = {"steps": 0, "peak_mass": 0}
             results.append(r)
             print(f"[loop] Ep {ep} → steps={r['steps']}  peak_mass={r['peak_mass']:.1f}")
         await browser.close()
@@ -422,15 +434,17 @@ def pick_tier(stats: dict, current_tier: int) -> tuple[int, str]:
 
 # ── Training ──────────────────────────────────────────────────────────────────
 
-async def run_training(tier: int, train_steps: int, model_path: str, cycle: int) -> None:
+async def run_training(tier: int, train_steps: int, model_path: str, cycle: int,
+                       self_play: bool = False) -> None:
     cfg = TIERS[tier]
-    print(f"\n[loop] TRAINING cycle {cycle} — tier {tier} ({cfg['label']}), {train_steps:,} steps")
+    sp_label = " + SELF-PLAY" if self_play else ""
+    print(f"\n[loop] TRAINING cycle {cycle} — tier {tier} ({cfg['label']}){sp_label}, {train_steps:,} steps")
     await push({
         "phase":      "training",
         "cycle":      cycle,
         "tier":       tier,
-        "tier_label": cfg["label"],
-        "status":     f"Cycle {cycle} · Training ({cfg['label']}: {cfg['num_bots']} bots)…",
+        "tier_label": cfg["label"] + sp_label,
+        "status":     f"Cycle {cycle} · Training ({cfg['label']}{sp_label})…",
     })
 
     cmd = [
@@ -442,6 +456,8 @@ async def run_training(tier: int, train_steps: int, model_path: str, cycle: int)
         "--map-size",    str(cfg["map_size"]),
         "--max-steps",   str(cfg["max_steps"]),
     ]
+    if self_play:
+        cmd += ["--self-play", "--self-play-frac", "0.5"]  # start with 50% policy bots
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -483,6 +499,8 @@ async def _main_loop():
 
     tier  = args.start_tier
     cycle = 0
+    good_cycles = 0      # consecutive cycles with avg_steps > GOOD
+    self_play_active = False
 
     print(f"[loop] Starting — model={args.model}  eval={args.eval_episodes} eps  "
           f"train={args.train_steps:,} steps  loops={'∞' if not args.loops else args.loops}")
@@ -500,7 +518,19 @@ async def _main_loop():
 
         # 2. Pick tier
         tier, reason = pick_tier(stats, tier)
-        print(f"[loop] Decision: {reason}")
+
+        # Track consecutive good cycles → activate self-play when consistently good
+        if stats["avg_steps"] >= GOOD and stats["avg_mass"] >= MASS_GOOD:
+            good_cycles += 1
+        else:
+            good_cycles = 0
+
+        if good_cycles >= 2 and not self_play_active:
+            self_play_active = True
+            print(f"[loop] 🎮 Self-play ACTIVATED — bot has been good for {good_cycles} cycles!")
+            reason += " | SELF-PLAY activated"
+
+        print(f"[loop] Decision: {reason}  (good_cycles={good_cycles}, self_play={self_play_active})")
         log_cycle(cycle, stats, tier, reason)
 
         await push({
@@ -514,7 +544,8 @@ async def _main_loop():
             break
 
         # 3. Train
-        await run_training(tier, args.train_steps, args.model, cycle)
+        await run_training(tier, args.train_steps, args.model, cycle,
+                           self_play=self_play_active)
 
         # 4. Check loop limit
         if args.loops > 0 and cycle >= args.loops:
