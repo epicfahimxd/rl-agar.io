@@ -120,6 +120,40 @@ _INJECT_JS = """
     }
     requestAnimationFrame(loop);
 
+    // ── Score reader: grab the displayed score from bottom-left HUD ──────────
+    // agar.io renders score as a DOM element in some versions, canvas text in others.
+    // We try DOM first, then fall back to scanning known global variables.
+    function readScore() {
+        // DOM element approach (works on some agar.io versions)
+        const selectors = [
+            '#score', '.score', '#ownScore', '[id*="score"]',
+            '[class*="score"]', '[class*="mass"]', '#leaderboard-score'
+        ];
+        for (const sel of selectors) {
+            try {
+                const el = document.querySelector(sel);
+                if (el) {
+                    const v = parseInt(el.textContent.replace(/[^0-9]/g, ''), 10);
+                    if (!isNaN(v) && v > 0) return v;
+                }
+            } catch(e) {}
+        }
+        // Global variable approach
+        try {
+            if (window.mc && window.mc.playerScore) return window.mc.playerScore;
+            if (window.playerScore) return window.playerScore;
+        } catch(e) {}
+        return null;
+    }
+
+    // Attach score to state on every update
+    const _origUpdate = updateStateFromCells;
+    updateStateFromCells = function() {
+        _origUpdate();
+        const sc = readScore();
+        if (sc !== null) window.__rl_state.score = sc;
+    };
+
     // Expose getter
     window.__rl_get_state = () => JSON.stringify(window.__rl_state);
 })();
@@ -215,7 +249,11 @@ def _state_to_obs(state: dict, prev_mass: float = 10.0) -> np.ndarray:
         return obs
 
     # Player centroid
-    total_mass = sum(math.pow(pc.get("r", 10) / 10.0, 2) for pc in pcs)
+    # Use the DOM score (actual server mass) if available — more accurate than radius calc
+    if state.get("score") and state["score"] > 0:
+        total_mass = float(state["score"])
+    else:
+        total_mass = sum(math.pow(pc.get("r", 10) / 10.0, 2) for pc in pcs)
     total_mass = max(total_mass, 1.0)
     cx = sum(pc["x"] for pc in pcs) / len(pcs)
     cy = sum(pc["y"] for pc in pcs) / len(pcs)

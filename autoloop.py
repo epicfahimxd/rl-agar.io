@@ -308,9 +308,12 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
             except Exception:
                 pass
 
-            # Mass
+            # Mass — prefer server score from DOM if available
             pcs = state.get("player_cells", [])
-            cur_mass = sum(math.pow(pc.get("r", 10)/10.0, 2) for pc in pcs) if pcs else 0.0
+            if state.get("score") and state["score"] > 0:
+                cur_mass = float(state["score"])
+            else:
+                cur_mass = sum(math.pow(pc.get("r", 10)/10.0, 2) for pc in pcs) if pcs else 0.0
             peak_mass = max(peak_mass, cur_mass)
             prev_mass = max(cur_mass, 1.0)
 
