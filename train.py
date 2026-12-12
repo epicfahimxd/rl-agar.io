@@ -91,12 +91,20 @@ def main():
     # The autoloop reloads checkpoints each cycle so bots improve over rounds.
     sp_agent = None
     if args.self_play:
+        import os
         from src.agents.ppo import PPOAgent as _PPO
         from pathlib import Path as _Path
         sp_agent = _PPO(obs_dim=OBS_DIM, action_dim=N_ACTIONS)
-        if args.resume and _Path(args.resume).exists():
-            sp_agent.load(args.resume)
-        print(f"[train] Self-play ON — {int(args.self_play_frac*100)}% of bots use trained policy")
+        # Use pool opponent if provided, otherwise fall back to current checkpoint
+        opponent_path = os.environ.get("RL_SELFPLAY_OPPONENT", args.resume or "")
+        if opponent_path and _Path(opponent_path).exists():
+            sp_agent.load(opponent_path)
+            print(f"[train] Self-play ON — opponent: {_Path(opponent_path).name}  "
+                  f"{int(args.self_play_frac*100)}% of bots use this policy")
+        else:
+            if args.resume and _Path(args.resume).exists():
+                sp_agent.load(args.resume)
+            print(f"[train] Self-play ON — {int(args.self_play_frac*100)}% of bots use trained policy")
 
     # --- Environments ---
     env_fns = [

@@ -472,11 +472,40 @@ def pick_tier(stats: dict, current_tier: int) -> tuple[int, str]:
 
 # ── Training ──────────────────────────────────────────────────────────────────
 
+POOL_DIR = Path("checkpoints/pool")
+
+def save_to_pool(model_path: str, cycle: int) -> None:
+    """Save a copy of the current checkpoint to the pool for self-play variety."""
+    POOL_DIR.mkdir(parents=True, exist_ok=True)
+    import shutil
+    dst = POOL_DIR / f"cycle_{cycle:04d}.pt"
+    shutil.copy2(model_path, dst)
+    # Keep only last 5 pool checkpoints
+    pool_files = sorted(POOL_DIR.glob("cycle_*.pt"))
+    for old in pool_files[:-5]:
+        old.unlink()
+    print(f"[loop] Pool: saved {dst.name} ({len(pool_files)} total)")
+
+def pick_pool_checkpoint(current_model: str) -> str:
+    """Pick a random past checkpoint from the pool, or fall back to current."""
+    import random
+    pool_files = sorted(POOL_DIR.glob("cycle_*.pt"))
+    if len(pool_files) >= 2:
+        # Pick randomly from pool (excluding the most recent = current)
+        choice = random.choice(pool_files[:-1])
+        return str(choice)
+    return current_model
+
 async def run_training(tier: int, train_steps: int, model_path: str, cycle: int,
-                       self_play: bool = False) -> None:
+                       self_play: bool = False, self_play_frac: float = 0.5) -> None:
     cfg = TIERS[tier]
     sp_label = " + SELF-PLAY" if self_play else ""
     print(f"\n[loop] TRAINING cycle {cycle} — tier {tier} ({cfg['label']}){sp_label}, {train_steps:,} steps")
+
+    # Save to pool before training so this checkpoint is available as an opponent
+    if self_play:
+        save_to_pool(model_path, cycle)
+
     await push({
         "phase":      "training",
         "cycle":      cycle,
@@ -495,7 +524,14 @@ async def run_training(tier: int, train_steps: int, model_path: str, cycle: int,
         "--max-steps",   str(cfg["max_steps"]),
     ]
     if self_play:
-        cmd += ["--self-play", "--self-play-frac", "0.5"]  # start with 50% policy bots
+        # Use a past checkpoint as the opponent bot policy (not just the current one)
+        opponent = pick_pool_checkpoint(model_path)
+        print(f"[loop] Self-play opponent: {Path(opponent).name}")
+        cmd += ["--self-play", "--self-play-frac", str(self_play_frac),
+                "--resume", model_path]  # resume from latest, bots use pool checkpoint
+        # Patch: pass opponent via env var so train.py can load it for bots
+        import os
+        os.environ["RL_SELFPLAY_OPPONENT"] = opponent
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -537,11 +573,12 @@ async def _main_loop():
 
     tier  = args.start_tier
     cycle = 0
-    good_cycles = 0      # consecutive cycles with avg_steps > GOOD
-    self_play_active = False
+    good_cycles = 0
+    self_play_active = args.force_self_play  # can be forced via flag
 
     print(f"[loop] Starting — model={args.model}  eval={args.eval_episodes} eps  "
-          f"train={args.train_steps:,} steps  loops={'∞' if not args.loops else args.loops}")
+          f"train={args.train_steps:,} steps  loops={'∞' if not args.loops else args.loops}  "
+          f"self_play={'FORCED ON' if self_play_active else 'auto'}")
 
     while True:
         cycle += 1
@@ -583,7 +620,8 @@ async def _main_loop():
 
         # 3. Train
         await run_training(tier, args.train_steps, args.model, cycle,
-                           self_play=self_play_active)
+                           self_play=self_play_active,
+                           self_play_frac=args.self_play_frac)
 
         # 4. Check loop limit
         if args.loops > 0 and cycle >= args.loops:
@@ -864,8 +902,10 @@ def main():
     p.add_argument("--train-steps",   type=int, default=500_000)
     p.add_argument("--loops",         type=int, default=0, help="0=forever")
     p.add_argument("--start-tier",    type=int, default=1)
-    p.add_argument("--eval-only",     action="store_true")
-    p.add_argument("--port",          type=int, default=7862)
+    p.add_argument("--eval-only",        action="store_true")
+    p.add_argument("--force-self-play",  action="store_true", help="Always use self-play training")
+    p.add_argument("--self-play-frac",   type=float, default=0.5, help="Fraction of bots using policy (default 0.5)")
+    p.add_argument("--port",             type=int, default=7862)
     _ARGS = p.parse_args()
     print(f"[loop] Viewer → http://127.0.0.1:{_ARGS.port}")
     uvicorn.run(app, host="127.0.0.1", port=_ARGS.port, log_level="warning")
