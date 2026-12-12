@@ -1,270 +1,617 @@
 #!/usr/bin/env python3
 """
-Autonomous training loop for the agar.io RL bot.
+Autonomous agar.io training loop with live web viewer.
 
 Cycle:
-  1. Evaluate the latest model on REAL agar.io for --eval-episodes episodes
-  2. Analyse performance (survival steps + peak mass)
-  3. Pick training difficulty based on how badly it performed
-  4. Train for --train-steps steps
-  5. Go to 1
+  1. Evaluate the latest model on REAL agar.io (headless) for --eval-episodes
+     → streams live screenshots to http://127.0.0.1:7862
+  2. Analyse survival time + peak mass
+  3. Pick training difficulty (5 tiers based on performance)
+  4. Train --train-steps in the simulation
+  5. Repeat
 
 Usage:
-    python3 autoloop.py                   # run forever
-    python3 autoloop.py --loops 5         # stop after 5 eval→train cycles
-    python3 autoloop.py --eval-only       # just evaluate, no training
-    python3 autoloop.py --headless        # hide the browser during eval
+    python3 autoloop.py                        # run forever
+    python3 autoloop.py --loops 5              # stop after 5 cycles
+    python3 autoloop.py --eval-only            # just evaluate, no training
+    python3 autoloop.py --train-steps 1000000  # 1M sim steps per round
+
+Then open http://127.0.0.1:7862 to watch.
 """
 
 import argparse
+import asyncio
+import base64
 import json
-import subprocess
+import math
 import sys
 import time
 from pathlib import Path
+from typing import Set
 
 import numpy as np
 import torch
+import uvicorn
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 
 sys.path.insert(0, str(Path(__file__).parent))
-from src.env.agario_real import AgarIORealEnv
+from src.env.agario_sim import OBS_DIM, N_ACTIONS, N_DIR, DIR_VECTORS
+from src.env.agario_real import _INJECT_JS, _state_to_obs
 from src.agents.ppo import PPOAgent
-from src.env.agario_sim import OBS_DIM, N_ACTIONS
 
-# ── Difficulty tiers ──────────────────────────────────────────────────────────
-# Each tier is what we train the simulation with when the bot does poorly.
-# Higher tier = harder sim = (hopefully) tougher real-world agent.
-TIERS = [
-    # tier 0 – easy warm-up
-    dict(label="Easy",      num_bots=5,  num_food=500, map_size=3000, max_steps=2000),
-    # tier 1 – default
-    dict(label="Normal",    num_bots=8,  num_food=400, map_size=3000, max_steps=2500),
-    # tier 2 – more pressure
-    dict(label="Hard",      num_bots=12, num_food=350, map_size=2800, max_steps=3000),
-    # tier 3 – crowded map
-    dict(label="Very Hard", num_bots=16, num_food=300, map_size=2500, max_steps=3000),
-    # tier 4 – brutal
-    dict(label="Extreme",   num_bots=20, num_food=250, map_size=2000, max_steps=3000),
-]
-
-# ── Performance thresholds ────────────────────────────────────────────────────
-# avg_steps < INSTANT_DEATH  → bot is dying almost instantly
-# avg_steps < STRUGGLING     → bot survives a bit but not well
-# avg_steps >= GOOD          → bot is doing well, stay at current tier
-INSTANT_DEATH = 150    # steps
-STRUGGLING    = 400    # steps
-GOOD          = 700    # steps
-MASS_GOOD     = 50.0   # peak mass considered "decent"
-
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+W, H = 1280, 720
 LOG_FILE = Path("logs/autoloop.jsonl")
 
+# ── Difficulty tiers ──────────────────────────────────────────────────────────
+TIERS = [
+    dict(label="Easy",      num_bots=5,  num_food=500, map_size=3000, max_steps=2000),
+    dict(label="Normal",    num_bots=8,  num_food=400, map_size=3000, max_steps=2500),
+    dict(label="Hard",      num_bots=12, num_food=350, map_size=2800, max_steps=3000),
+    dict(label="Very Hard", num_bots=16, num_food=300, map_size=2500, max_steps=3000),
+    dict(label="Extreme",   num_bots=20, num_food=250, map_size=2000, max_steps=3000),
+]
+INSTANT_DEATH = 150
+STRUGGLING    = 400
+GOOD          = 700
+MASS_GOOD     = 50.0
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+AD_PATTERNS = [
+    "*://*.doubleclick.net/**", "*://*.googlesyndication.com/**",
+    "*://*.googletagmanager.com/**", "*://*.googletagservices.com/**",
+    "*://*.google-analytics.com/**", "*://*.adnxs.com/**",
+    "*://*.adsrvr.org/**", "*://*.advertising.com/**",
+    "*://*.adroll.com/**", "*://*.moatads.com/**",
+    "*://*.outbrain.com/**", "*://*.taboola.com/**",
+    "*://*.amazon-adsystem.com/**", "*://*.scorecardresearch.com/**",
+    "*://*.rubiconproject.com/**", "*://*.pubmatic.com/**",
+    "*://*.criteo.com/**", "*://*.unity3d.com/ads/**",
+    "*://*.unityads.unity3d.com/**",
+]
+
+# ── FastAPI + WebSocket viewer ────────────────────────────────────────────────
+app = FastAPI()
+_clients: Set[WebSocket] = set()
+_latest: dict = {}
+_ARGS = None
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return _HTML
+
+
+@app.websocket("/ws")
+async def ws_ep(ws: WebSocket):
+    await ws.accept()
+    _clients.add(ws)
+    if _latest:
+        try:
+            await ws.send_text(json.dumps(_latest))
+        except Exception:
+            pass
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        _clients.discard(ws)
+
+
+async def push(payload: dict):
+    _latest.update(payload)
+    msg = json.dumps(payload)
+    dead = set()
+    for ws in list(_clients):
+        try:
+            await ws.send_text(msg)
+        except Exception:
+            dead.add(ws)
+    _clients -= dead
+
+
+# ── Agent helpers ─────────────────────────────────────────────────────────────
 
 def load_agent(model_path: str) -> PPOAgent:
     agent = PPOAgent(obs_dim=OBS_DIM, action_dim=N_ACTIONS)
     p = Path(model_path)
     if p.exists():
         agent.load(str(p))
-        print(f"[loop] Model loaded: {p} (updates={agent.total_updates})")
+        print(f"[loop] Model loaded (updates={agent.total_updates})")
     else:
-        print(f"[loop] WARNING: {p} not found — using random policy")
+        print(f"[loop] WARNING: {p} not found, using random policy")
     return agent
 
 
-def run_eval_episode(env: AgarIORealEnv, agent: PPOAgent, greedy: bool) -> dict:
-    obs, _ = env.reset()
-    total_reward = 0.0
+# ── CV fallback ───────────────────────────────────────────────────────────────
+
+def cv_extract(png_bytes: bytes) -> dict | None:
+    try:
+        import cv2
+        arr = np.frombuffer(png_bytes, np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        img = img[:int(H * 0.88), :]
+        ih, iw = img.shape[:2]
+        cx, cy = iw // 2, ih // 2
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (9, 9), 2)
+        circles = cv2.HoughCircles(blur, cv2.HOUGH_GRADIENT, 1.2, 12,
+                                   param1=60, param2=20, minRadius=3, maxRadius=250)
+        player_cells, food, enemies = [], [], []
+        if circles is not None:
+            circles = np.round(circles[0]).astype(int)
+            best_r = max((r for x, y, r in circles
+                          if math.hypot(x-cx, y-cy) < 150), default=0)
+            for x, y, r in circles:
+                if r == best_r and math.hypot(x-cx, y-cy) < 150:
+                    player_cells.append({"x": float(cx), "y": float(cy), "r": float(r)})
+                elif r < 10:
+                    food.append({"x": float(x), "y": float(y), "r": float(r)})
+                else:
+                    enemies.append({"x": float(x), "y": float(y), "r": float(r)})
+        if not player_cells:
+            player_cells = [{"x": float(cx), "y": float(cy), "r": 10.0}]
+        return {"player_cells": player_cells, "food": food, "enemies": enemies,
+                "viruses": [], "width": iw, "height": ih, "source": "cv"}
+    except Exception:
+        return None
+
+
+# ── Single eval episode ───────────────────────────────────────────────────────
+
+async def eval_episode(browser, agent, ep_num: int, cycle: int,
+                       total_eps: int, max_steps: int = 6000) -> dict:
+    ctx = await browser.new_context(
+        viewport={"width": W, "height": H}, user_agent=UA)
+    page = await ctx.new_page()
+
+    async def _block(route): await route.abort()
+    for pat in AD_PATTERNS:
+        await page.route(pat, _block)
+
     step = 0
     peak_mass = 10.0
+    prev_mass = 10.0
+    dead_frames = 0
 
-    while True:
-        obs_t = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
-        with torch.no_grad():
-            if greedy:
-                action = int(agent.act_greedy(obs_t)[0])
-            else:
+    try:
+        # ── Load agar.io ──────────────────────────────────────────────────────
+        await push({"status": f"Cycle {cycle} · Ep {ep_num}/{total_eps}: loading…",
+                    "phase": "eval", "cycle": cycle, "ep": ep_num, "step": 0, "mass": 0})
+        try:
+            await page.goto("https://agar.io", wait_until="domcontentloaded", timeout=60000)
+        except Exception as e:
+            print(f"[loop] Load error ep {ep_num}: {e}")
+            return {"steps": 0, "peak_mass": 0}
+        await asyncio.sleep(3)
+        try:
+            await page.evaluate(_INJECT_JS)
+        except Exception:
+            pass
+
+        # ── Enter game ────────────────────────────────────────────────────────
+        in_game = False
+        for attempt in range(8):
+            try:
+                try:
+                    await page.fill('input[placeholder="Nick"]', "AutoLoopBot", timeout=2000)
+                except Exception:
+                    try:
+                        await page.fill("input", "AutoLoopBot")
+                    except Exception:
+                        pass
+                clicked = False
+                for sel in ['button:has-text("Play")', '#play-btn', '.play-btn']:
+                    try:
+                        await page.click(sel, timeout=2000)
+                        clicked = True
+                        break
+                    except Exception:
+                        pass
+                if not clicked:
+                    await page.keyboard.press("Enter")
+                await asyncio.sleep(3)
+                canvas = await page.query_selector("canvas")
+                if canvas and await canvas.is_visible():
+                    in_game = True
+                    break
+                else:
+                    try:
+                        ss = await page.screenshot(type="jpeg", quality=50)
+                        await push({"img": base64.b64encode(ss).decode(),
+                                    "status": f"Trying to enter game… (attempt {attempt+1})",
+                                    "phase": "eval", "cycle": cycle, "ep": ep_num})
+                    except Exception:
+                        pass
+                    await asyncio.sleep(2)
+            except Exception:
+                await asyncio.sleep(2)
+
+        if not in_game:
+            print(f"[loop] Could not enter game ep {ep_num}")
+            return {"steps": 0, "peak_mass": 0}
+
+        try:
+            await page.evaluate(_INJECT_JS)
+        except Exception:
+            pass
+
+        await asyncio.sleep(1)
+        print(f"[loop] Ep {ep_num} in game, playing…")
+
+        # ── Game loop ─────────────────────────────────────────────────────────
+        while step < max_steps:
+            step += 1
+
+            # Check page alive
+            try:
+                _ = page.url
+            except Exception:
+                break
+
+            # Screenshot
+            try:
+                png = await page.screenshot(type="jpeg", quality=65)
+            except Exception:
+                await asyncio.sleep(0.1)
+                continue
+
+            # State extraction: JS first, CV fallback
+            state = None
+            try:
+                raw = await page.evaluate(
+                    "window.__rl_get_state ? window.__rl_get_state() : null")
+                if raw:
+                    s = json.loads(raw)
+                    if s.get("ready") and s.get("player_cells"):
+                        s["width"] = W
+                        s["height"] = H
+                        state = s
+            except Exception:
+                pass
+            if state is None:
+                state = cv_extract(png)
+            if state is None:
+                await asyncio.sleep(0.1)
+                continue
+
+            # Choose action
+            obs = _state_to_obs(state, prev_mass)
+            obs_t = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
+            with torch.no_grad():
                 a, _, _ = agent.act(obs_t)
                 action = int(a[0]) if hasattr(a, "__len__") else int(a)
 
-        obs, reward, terminated, truncated, info = env.step(action)
-        total_reward += reward
-        step += 1
-        peak_mass = max(peak_mass, info.get("mass", 0.0))
+            # Apply action
+            try:
+                if action < N_DIR:
+                    dx, dy = DIR_VECTORS[action]
+                    await page.mouse.move(int(W/2 + dx*350), int(H/2 + dy*350))
+                elif action == N_DIR:
+                    await page.keyboard.press("Space")
+                else:
+                    await page.keyboard.press("w")
+            except Exception:
+                pass
 
-        if terminated or truncated:
-            break
+            # Mass
+            pcs = state.get("player_cells", [])
+            cur_mass = sum(math.pow(pc.get("r", 10)/10.0, 2) for pc in pcs) if pcs else 0.0
+            peak_mass = max(peak_mass, cur_mass)
+            prev_mass = max(cur_mass, 1.0)
 
-    return {"steps": step, "peak_mass": peak_mass, "total_reward": total_reward}
+            # Stream to viewer
+            await push({
+                "img":    base64.b64encode(png).decode(),
+                "phase":  "eval",
+                "cycle":  cycle,
+                "ep":     ep_num,
+                "step":   step,
+                "mass":   round(cur_mass, 1),
+                "status": f"Cycle {cycle} · Ep {ep_num}/{total_eps} · step {step}",
+            })
 
+            # Death detection
+            try:
+                cont = await page.query_selector('button:has-text("Continue")')
+                if cont and await cont.is_visible():
+                    dead_frames += 1
+                    if dead_frames >= 3:
+                        print(f"[loop] Ep {ep_num} died at step {step} (mass={peak_mass:.1f})")
+                        break
+                else:
+                    dead_frames = 0
+            except Exception:
+                dead_frames = 0
 
-def evaluate(model_path: str, n_episodes: int, headless: bool, greedy: bool) -> dict:
-    """Run n_episodes on real agar.io and return averaged stats."""
-    print(f"\n{'='*60}")
-    print(f"[loop] EVALUATING on real agar.io ({n_episodes} episodes)…")
-    print(f"{'='*60}")
+            await asyncio.sleep(0.10)
 
-    agent = load_agent(model_path)
-    env = AgarIORealEnv(
-        headless=headless,
-        step_delay=0.08,
-        max_steps=10000,
-        nickname="AutoLoopBot",
-    )
-
-    results = []
-    try:
-        for ep in range(1, n_episodes + 1):
-            print(f"[loop] Episode {ep}/{n_episodes}…")
-            r = run_eval_episode(env, agent, greedy)
-            results.append(r)
-            print(
-                f"[loop]   steps={r['steps']}  "
-                f"peak_mass={r['peak_mass']:.1f}  "
-                f"reward={r['total_reward']:.2f}"
-            )
+    except Exception as e:
+        print(f"[loop] Ep {ep_num} error: {e}")
     finally:
-        env.close()
+        try:
+            await ctx.close()
+        except Exception:
+            pass
 
-    avg_steps     = float(np.mean([r["steps"]      for r in results]))
-    avg_mass      = float(np.mean([r["peak_mass"]  for r in results]))
-    avg_reward    = float(np.mean([r["total_reward"] for r in results]))
+    return {"steps": step, "peak_mass": peak_mass}
 
-    summary = {
-        "avg_steps":  avg_steps,
-        "avg_mass":   avg_mass,
-        "avg_reward": avg_reward,
-        "episodes":   results,
-    }
-    print(
-        f"\n[loop] Eval summary → "
-        f"avg_steps={avg_steps:.0f}  "
-        f"avg_peak_mass={avg_mass:.1f}  "
-        f"avg_reward={avg_reward:.2f}"
-    )
-    return summary
 
+# ── Eval cycle (N episodes) ───────────────────────────────────────────────────
+
+async def run_eval(model_path: str, n_episodes: int, cycle: int) -> dict:
+    from playwright.async_api import async_playwright
+    agent = load_agent(model_path)
+    results = []
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-setuid-sandbox",
+                  "--disable-blink-features=AutomationControlled"])
+        for ep in range(1, n_episodes + 1):
+            r = await eval_episode(browser, agent, ep, cycle, n_episodes)
+            results.append(r)
+            print(f"[loop] Ep {ep} → steps={r['steps']}  peak_mass={r['peak_mass']:.1f}")
+        await browser.close()
+
+    avg_steps  = float(np.mean([r["steps"]     for r in results]))
+    avg_mass   = float(np.mean([r["peak_mass"] for r in results]))
+    print(f"[loop] Eval done → avg_steps={avg_steps:.0f}  avg_mass={avg_mass:.1f}")
+    return {"avg_steps": avg_steps, "avg_mass": avg_mass, "episodes": results}
+
+
+# ── Tier picker ───────────────────────────────────────────────────────────────
 
 def pick_tier(stats: dict, current_tier: int) -> tuple[int, str]:
-    """
-    Decide which difficulty tier to train at next.
-    Returns (tier_index, reason_string).
-    """
-    avg_steps = stats["avg_steps"]
-    avg_mass  = stats["avg_mass"]
-
-    if avg_steps < INSTANT_DEATH:
-        # Dying almost immediately — jump up two tiers
-        new_tier = min(current_tier + 2, len(TIERS) - 1)
-        reason = f"dying instantly (avg {avg_steps:.0f} steps) → jumping to tier {new_tier}"
-    elif avg_steps < STRUGGLING:
-        # Dying quickly — go up one tier
-        new_tier = min(current_tier + 1, len(TIERS) - 1)
-        reason = f"struggling (avg {avg_steps:.0f} steps) → moving to tier {new_tier}"
-    elif avg_steps >= GOOD and avg_mass >= MASS_GOOD:
-        # Doing well — drop one tier (don't over-train on easy settings)
-        new_tier = max(current_tier - 1, 0)
-        reason = f"doing well (avg {avg_steps:.0f} steps, mass {avg_mass:.1f}) → easing to tier {new_tier}"
+    s, m = stats["avg_steps"], stats["avg_mass"]
+    if s < INSTANT_DEATH:
+        t = min(current_tier + 2, len(TIERS) - 1)
+        reason = f"dying instantly ({s:.0f} steps) → tier {t} ({TIERS[t]['label']})"
+    elif s < STRUGGLING:
+        t = min(current_tier + 1, len(TIERS) - 1)
+        reason = f"struggling ({s:.0f} steps) → tier {t} ({TIERS[t]['label']})"
+    elif s >= GOOD and m >= MASS_GOOD:
+        t = max(current_tier - 1, 0)
+        reason = f"doing well ({s:.0f} steps, mass {m:.1f}) → tier {t} ({TIERS[t]['label']})"
     else:
-        # Middling — stay at same tier
-        new_tier = current_tier
-        reason = f"middling (avg {avg_steps:.0f} steps) → keeping tier {new_tier}"
-
-    return new_tier, reason
+        t = current_tier
+        reason = f"middling ({s:.0f} steps) → keeping tier {t} ({TIERS[t]['label']})"
+    return t, reason
 
 
-def train(model_path: str, train_steps: int, tier: int) -> None:
-    """Launch train.py as a subprocess with the chosen difficulty tier."""
+# ── Training ──────────────────────────────────────────────────────────────────
+
+async def run_training(tier: int, train_steps: int, model_path: str, cycle: int) -> None:
     cfg = TIERS[tier]
-    print(f"\n{'='*60}")
-    print(f"[loop] TRAINING — tier {tier} ({cfg['label']})")
-    print(f"[loop]   bots={cfg['num_bots']}  food={cfg['num_food']}  "
-          f"map={cfg['map_size']}  steps={train_steps:,}")
-    print(f"{'='*60}\n")
+    print(f"\n[loop] TRAINING cycle {cycle} — tier {tier} ({cfg['label']}), {train_steps:,} steps")
+    await push({
+        "phase":      "training",
+        "cycle":      cycle,
+        "tier":       tier,
+        "tier_label": cfg["label"],
+        "status":     f"Cycle {cycle} · Training ({cfg['label']}: {cfg['num_bots']} bots)…",
+    })
 
     cmd = [
         sys.executable, "train.py",
-        "--resume",    model_path,
+        "--resume",      model_path,
         "--total-steps", str(train_steps),
         "--num-bots",    str(cfg["num_bots"]),
         "--num-food",    str(cfg["num_food"]),
         "--map-size",    str(cfg["map_size"]),
         "--max-steps",   str(cfg["max_steps"]),
     ]
-    subprocess.run(cmd, check=True)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    async for raw in proc.stdout:
+        line = raw.decode().strip()
+        if line:
+            print(f"[train] {line}")
+            await push({"train_log": line,
+                        "status": f"Training ({cfg['label']}) · {line[:60]}"})
+    await proc.wait()
+    print(f"[loop] Training done (cycle {cycle})")
 
+
+# ── Log ───────────────────────────────────────────────────────────────────────
 
 def log_cycle(cycle: int, stats: dict, tier: int, reason: str) -> None:
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     entry = {
-        "cycle": cycle,
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "cycle":      cycle,
+        "time":       time.strftime("%Y-%m-%dT%H:%M:%S"),
         "avg_steps":  stats["avg_steps"],
         "avg_mass":   stats["avg_mass"],
-        "avg_reward": stats["avg_reward"],
         "next_tier":  tier,
         "tier_label": TIERS[tier]["label"],
         "reason":     reason,
     }
     with open(LOG_FILE, "a") as f:
         f.write(json.dumps(entry) + "\n")
-    print(f"[loop] Logged → {LOG_FILE}")
 
 
-# ── Main loop ─────────────────────────────────────────────────────────────────
+# ── Main loop (async background task) ────────────────────────────────────────
 
-def main():
-    p = argparse.ArgumentParser(description="Autonomous agar.io training loop")
-    p.add_argument("--model",         default="checkpoints/latest.pt")
-    p.add_argument("--eval-episodes", type=int,   default=3,       help="Episodes per eval")
-    p.add_argument("--train-steps",   type=int,   default=500_000, help="Sim steps per training round")
-    p.add_argument("--loops",         type=int,   default=0,       help="0 = run forever")
-    p.add_argument("--start-tier",    type=int,   default=1,       help="Starting difficulty tier (0-4)")
-    p.add_argument("--headless",      action="store_true",         help="Hide browser during eval")
-    p.add_argument("--greedy",        action="store_true",         help="Deterministic policy during eval")
-    p.add_argument("--eval-only",     action="store_true",         help="Only evaluate, skip training")
-    args = p.parse_args()
+async def _main_loop():
+    global _ARGS
+    args = _ARGS
+    await asyncio.sleep(1)  # let FastAPI start
 
     tier  = args.start_tier
     cycle = 0
 
-    print(f"\n[loop] Starting autonomous training loop")
-    print(f"[loop] Model: {args.model}")
-    print(f"[loop] Eval episodes per cycle: {args.eval_episodes}")
-    print(f"[loop] Train steps per cycle:   {args.train_steps:,}")
-    print(f"[loop] Starting difficulty tier: {tier} ({TIERS[tier]['label']})")
-    print(f"[loop] Max cycles: {'∞' if args.loops == 0 else args.loops}\n")
+    print(f"[loop] Starting — model={args.model}  eval={args.eval_episodes} eps  "
+          f"train={args.train_steps:,} steps  loops={'∞' if not args.loops else args.loops}")
 
     while True:
         cycle += 1
-        print(f"\n{'#'*60}")
-        print(f"# CYCLE {cycle}" + (f" / {args.loops}" if args.loops else ""))
-        print(f"{'#'*60}")
+        print(f"\n{'#'*55}\n# CYCLE {cycle}\n{'#'*55}")
+
+        await push({"phase": "eval", "cycle": cycle, "tier": tier,
+                    "tier_label": TIERS[tier]["label"],
+                    "status": f"Cycle {cycle} · starting eval…"})
 
         # 1. Evaluate
-        stats = evaluate(args.model, args.eval_episodes, args.headless, args.greedy)
-
-        if args.eval_only:
-            print("[loop] --eval-only set, stopping.")
-            break
+        stats = await run_eval(args.model, args.eval_episodes, cycle)
 
         # 2. Pick tier
         tier, reason = pick_tier(stats, tier)
-        print(f"\n[loop] Decision: {reason}")
-
-        # 3. Log
+        print(f"[loop] Decision: {reason}")
         log_cycle(cycle, stats, tier, reason)
 
-        # 4. Train
-        train(args.model, args.train_steps, tier)
+        await push({
+            "decision":   reason,
+            "avg_steps":  stats["avg_steps"],
+            "avg_mass":   stats["avg_mass"],
+        })
 
-        # 5. Check loop limit
-        if args.loops > 0 and cycle >= args.loops:
-            print(f"\n[loop] Reached {args.loops} cycles — done!")
+        if args.eval_only:
+            print("[loop] --eval-only set, done.")
             break
 
-        print(f"\n[loop] Cycle {cycle} complete. Starting cycle {cycle + 1}…")
-        time.sleep(2)
+        # 3. Train
+        await run_training(tier, args.train_steps, args.model, cycle)
+
+        # 4. Check loop limit
+        if args.loops > 0 and cycle >= args.loops:
+            print(f"[loop] Reached {args.loops} cycles — done!")
+            await push({"status": "Done! All cycles complete.", "phase": "done"})
+            break
+
+        print(f"[loop] Cycle {cycle} complete → starting cycle {cycle+1}")
+        await asyncio.sleep(2)
+
+
+@app.on_event("startup")
+async def _startup():
+    asyncio.create_task(_safe_main_loop())
+
+
+async def _safe_main_loop():
+    try:
+        await _main_loop()
+    except Exception as e:
+        print(f"[loop] Fatal error: {e}")
+        import traceback; traceback.print_exc()
+        await push({"status": f"Fatal error: {e}", "phase": "error"})
+
+
+# ── HTML viewer ───────────────────────────────────────────────────────────────
+
+_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Agar.io AutoLoop — Live Viewer</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#0d1117;color:#e6edf3;font-family:'Segoe UI',system-ui,sans-serif;
+       display:flex;flex-direction:column;align-items:center;padding:16px 8px;}
+  h2{font-size:1rem;color:#8b949e;margin-bottom:6px;letter-spacing:.05em;text-align:center}
+  #sb{font-size:.8rem;margin-bottom:6px;height:1.3em;color:#3fb950;text-align:center;max-width:900px}
+  #gf{position:relative;width:100%;max-width:1280px;border:2px solid #30363d;border-radius:8px;
+      overflow:hidden;background:#0d1117;aspect-ratio:16/9}
+  #gi{width:100%;height:100%;object-fit:cover;display:block}
+  #ov{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+      background:rgba(0,0,0,.75);font-size:1.1rem;color:#8b949e;text-align:center;padding:20px}
+  #hud{display:flex;gap:16px;margin-top:8px;font-size:.8rem;color:#8b949e;flex-wrap:wrap;justify-content:center}
+  #hud b{color:#e6edf3}
+  #log{margin-top:8px;width:100%;max-width:900px;background:#161b22;border:1px solid #30363d;
+       border-radius:6px;padding:8px;font-size:.7rem;color:#8b949e;height:80px;overflow-y:auto;
+       font-family:monospace;display:none}
+  .badge{display:inline-block;padding:2px 8px;border-radius:12px;font-size:.7rem;font-weight:600}
+  .eval{background:#1f4f28;color:#3fb950}
+  .training{background:#3d2e06;color:#d29922}
+  .done{background:#1f3a5f;color:#58a6ff}
+  .error{background:#3d1a1a;color:#f85149}
+  .dot{display:inline-block;width:7px;height:7px;border-radius:50%;
+       background:#3fb950;margin-right:5px;animation:p 1s infinite}
+  @keyframes p{0%,100%{opacity:1}50%{opacity:.3}}
+</style>
+</head>
+<body>
+<h2><span class="dot"></span>Agar.io AutoLoop — Autonomous Training</h2>
+<div id="sb">Connecting…</div>
+<div id="gf">
+  <img id="gi" src="" alt="">
+  <div id="ov">Waiting for first frame…</div>
+</div>
+<div id="hud">
+  <span>Cycle: <b id="cy">—</b></span>
+  <span>Phase: <b id="ph">—</b></span>
+  <span>Tier: <b id="ti">—</b></span>
+  <span>Episode: <b id="ep">—</b></span>
+  <span>Step: <b id="st">—</b></span>
+  <span>Mass: <b id="ma">—</b></span>
+  <span>Avg Steps: <b id="as">—</b></span>
+  <span>Last Decision: <b id="de" style="max-width:300px;display:inline-block">—</b></span>
+</div>
+<div id="log"></div>
+<script>
+const gi=document.getElementById('gi'), ov=document.getElementById('ov'), sb=document.getElementById('sb');
+const log=document.getElementById('log');
+const PHASE_LABELS={eval:'Evaluating',training:'Training',done:'Done',error:'Error'};
+const PHASE_CLASS={eval:'eval',training:'training',done:'done',error:'error'};
+const ws=new WebSocket(`ws://${location.host}/ws`);
+ws.onopen=()=>{sb.textContent='● Connected'; sb.style.color='#3fb950';};
+ws.onclose=()=>{sb.textContent='○ Disconnected'; sb.style.color='#f85149';};
+ws.onmessage=e=>{
+  const d=JSON.parse(e.data);
+  if(d.img){gi.src='data:image/jpeg;base64,'+d.img; ov.style.display='none';}
+  if(d.status) sb.textContent='● '+d.status;
+  if(d.phase!==undefined){
+    const lbl=PHASE_LABELS[d.phase]||d.phase;
+    const cls=PHASE_CLASS[d.phase]||'eval';
+    document.getElementById('ph').innerHTML=`<span class="badge ${cls}">${lbl}</span>`;
+    log.style.display = d.phase==='training' ? 'block' : 'none';
+    if(d.phase==='training') ov.style.display='flex', ov.textContent='Training in progress…';
+  }
+  if(d.cycle!==undefined) document.getElementById('cy').textContent=d.cycle;
+  if(d.tier_label!==undefined) document.getElementById('ti').textContent=d.tier_label;
+  if(d.ep!==undefined) document.getElementById('ep').textContent=d.ep;
+  if(d.step!==undefined) document.getElementById('st').textContent=d.step;
+  if(d.mass!==undefined) document.getElementById('ma').textContent=d.mass;
+  if(d.avg_steps!==undefined) document.getElementById('as').textContent=Math.round(d.avg_steps);
+  if(d.decision!==undefined) document.getElementById('de').textContent=d.decision;
+  if(d.train_log){
+    const line=document.createElement('div');
+    line.textContent=d.train_log;
+    log.appendChild(line);
+    log.scrollTop=log.scrollHeight;
+  }
+};
+setInterval(()=>{if(ws.readyState===1)ws.send('ping');},5000);
+</script>
+</body>
+</html>
+"""
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+def main():
+    global _ARGS
+    p = argparse.ArgumentParser(description="Autonomous agar.io training loop")
+    p.add_argument("--model",         default="checkpoints/latest.pt")
+    p.add_argument("--eval-episodes", type=int, default=3)
+    p.add_argument("--train-steps",   type=int, default=500_000)
+    p.add_argument("--loops",         type=int, default=0, help="0=forever")
+    p.add_argument("--start-tier",    type=int, default=1)
+    p.add_argument("--eval-only",     action="store_true")
+    p.add_argument("--port",          type=int, default=7862)
+    _ARGS = p.parse_args()
+    print(f"[loop] Viewer → http://127.0.0.1:{_ARGS.port}")
+    uvicorn.run(app, host="127.0.0.1", port=_ARGS.port, log_level="warning")
 
 
 if __name__ == "__main__":

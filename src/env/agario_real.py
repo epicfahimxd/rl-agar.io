@@ -390,8 +390,27 @@ class AgarIORealEnv(gym.Env):
             ),
         )
         self._page = await context.new_page()
-        # agar.io maintains a WebSocket so 'networkidle' never fires — use 'load'
-        await self._page.goto(self.AGARIO_URL, wait_until="load", timeout=30000)
+
+        # Block ads & trackers
+        _AD_PATTERNS = [
+            "*://*.doubleclick.net/**", "*://*.googlesyndication.com/**",
+            "*://*.googletagmanager.com/**", "*://*.googletagservices.com/**",
+            "*://*.google-analytics.com/**", "*://*.adnxs.com/**",
+            "*://*.adsrvr.org/**", "*://*.advertising.com/**",
+            "*://*.adroll.com/**", "*://*.moatads.com/**",
+            "*://*.outbrain.com/**", "*://*.taboola.com/**",
+            "*://*.amazon-adsystem.com/**", "*://*.scorecardresearch.com/**",
+            "*://*.rubiconproject.com/**", "*://*.pubmatic.com/**",
+            "*://*.criteo.com/**", "*://*.unity3d.com/ads/**",
+            "*://*.unityads.unity3d.com/**",
+        ]
+        async def _block(route): await route.abort()
+        for pat in _AD_PATTERNS:
+            await self._page.route(pat, _block)
+
+        # agar.io maintains a WebSocket so 'networkidle' never fires — use domcontentloaded
+        await self._page.goto(self.AGARIO_URL, wait_until="domcontentloaded", timeout=60000)
+        await asyncio.sleep(2)  # let JS finish initialising
 
         # Inject our state extraction script
         await self._page.evaluate(_INJECT_JS)
