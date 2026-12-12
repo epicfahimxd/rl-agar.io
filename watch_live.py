@@ -243,35 +243,71 @@ async def bot_loop(args):
             except Exception:
                 pass
 
-            # ── Enter nickname and click Play ────────────────────────────────
-            try:
-                await page.click('input[placeholder="Nick"]', timeout=5000)
-                await page.fill('input[placeholder="Nick"]', args.nickname)
-            except Exception:
+            # ── Enter nickname and click Play (retry loop) ───────────────────
+            in_game = False
+            for attempt in range(8):
                 try:
-                    await page.fill("input", args.nickname)
-                except Exception:
-                    pass
+                    # Fill nickname
+                    try:
+                        await page.click('input[placeholder="Nick"]', timeout=3000)
+                        await page.fill('input[placeholder="Nick"]', args.nickname)
+                    except Exception:
+                        try:
+                            await page.fill("input", args.nickname)
+                        except Exception:
+                            pass
 
-            try:
-                await page.click('button:has-text("Play")', timeout=5000)
-                print("[bot] Clicked Play")
-            except Exception:
-                try:
-                    await page.keyboard.press("Enter")
-                except Exception:
-                    pass
+                    # Click Play button (try multiple selectors)
+                    clicked = False
+                    for sel in ['button:has-text("Play")', 'input[type="button"]',
+                                '#play-btn', '.play-btn', 'button.btn']:
+                        try:
+                            await page.click(sel, timeout=2000)
+                            print(f"[bot] Clicked Play (selector: {sel})")
+                            clicked = True
+                            break
+                        except Exception:
+                            pass
+                    if not clicked:
+                        await page.keyboard.press("Enter")
+                        print("[bot] Pressed Enter to play")
 
-            # ── Wait for ad / lobby screen (up to 45 s) ──────────────────────────
-            print("[bot] Waiting for game to start…")
-            await push({"status": "Waiting for game to start…", "ep": ep})
+                    # Wait and check if we're actually in game (canvas visible)
+                    await asyncio.sleep(3)
+                    canvas = await page.query_selector("canvas")
+                    if canvas and await canvas.is_visible():
+                        print("[bot] Canvas detected — in game!")
+                        in_game = True
+                        break
+                    else:
+                        print(f"[bot] Still on play screen, retrying… (attempt {attempt+1}/8)")
+                        # Send screenshot so user can see what's happening
+                        try:
+                            ss = await page.screenshot(type="jpeg", quality=60)
+                            await push({"img": base64.b64encode(ss).decode(),
+                                        "status": f"Trying to enter game… (attempt {attempt+1})",
+                                        "ep": ep, "step": 0, "mass": 0})
+                        except Exception:
+                            pass
+                        await asyncio.sleep(2)
+                except Exception as e:
+                    print(f"[bot] Play attempt error: {e}")
+                    await asyncio.sleep(2)
+
+            if not in_game:
+                print("[bot] Could not enter game after 8 attempts, retrying episode…")
+                await ctx.close()
+                await asyncio.sleep(3)
+                continue
+
+            # ── Wait for any post-play ad (up to 30 s) ───────────────────────
+            print("[bot] Waiting for any ad to finish…")
+            await push({"status": "Waiting for ad…", "ep": ep})
             ad_start = time.time()
-            while time.time() - ad_start < 45:
-                # Check page is still alive
+            while time.time() - ad_start < 30:
                 try:
                     _ = page.url
                 except Exception:
-                    print("[bot] Page closed during ad wait, retrying episode…")
                     break
 
                 try:
@@ -284,10 +320,18 @@ async def bot_loop(args):
                 except Exception:
                     pass
 
+                # If canvas still visible we're good, no ad
+                try:
+                    canvas = await page.query_selector("canvas")
+                    if canvas and await canvas.is_visible():
+                        break
+                except Exception:
+                    pass
+
                 try:
                     ss = await page.screenshot(type="jpeg", quality=60)
                     await push({"img": base64.b64encode(ss).decode(),
-                                "status": f"Starting… ({int(time.time()-ad_start)}s)",
+                                "status": f"Ad playing… ({int(time.time()-ad_start)}s)",
                                 "ep": ep, "step": 0, "mass": 0})
                 except Exception:
                     pass
