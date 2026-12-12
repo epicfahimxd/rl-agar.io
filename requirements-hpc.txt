@@ -1,0 +1,4 @@
+# Minimal deps for pure sim training on HPC (no browser, no viewer)
+torch>=2.0.0
+numpy>=1.24.0
+gymnasium>=0.29.0
