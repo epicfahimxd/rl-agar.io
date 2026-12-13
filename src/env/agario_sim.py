@@ -147,13 +147,16 @@ class PolicyBot:
     """
 
     def __init__(self, x: float, y: float, mass: float, agent, map_size: float,
-                 view_range: float = 800.0):
+                 view_range: float = 800.0, infer_every: int = 3):
         self.x = x
         self.y = y
         self.mass = mass
         self._agent = agent
         self._map_size = map_size
         self._view_range = view_range
+        self._infer_every = infer_every  # only run NN every N steps (saves 3x compute)
+        self._step_count = 0
+        self._last_action = 4  # default: move right
 
     @property
     def r(self):
@@ -237,11 +240,15 @@ class PolicyBot:
                all_bots: list = None):
         """Choose action with the policy and move."""
         import torch
-        obs = self._get_obs(food, all_bots or [], player_cells)
-        obs_t = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
-        with torch.no_grad():
-            action = int(self._agent.act_greedy(obs_t)[0])
+        self._step_count += 1
+        # Only run NN inference every _infer_every steps to save compute
+        if self._step_count % self._infer_every == 0:
+            obs = self._get_obs(food, all_bots or [], player_cells)
+            obs_t = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
+            with torch.no_grad():
+                self._last_action = int(self._agent.act_greedy(obs_t)[0])
 
+        action = self._last_action
         if action < N_DIR:
             dx, dy = DIR_VECTORS[action]
             speed = cell_speed(self.mass)

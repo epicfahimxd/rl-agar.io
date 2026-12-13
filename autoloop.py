@@ -283,7 +283,7 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
 
         await asyncio.sleep(2)  # let game fully start before we check death
         print(f"[loop] Ep {ep_num} in game, playing…")
-        grace_steps = 15  # don't check for death in first N steps
+        grace_steps = 30  # don't check for death in first N steps (step 18 false deaths observed)
 
         # ── Game loop ─────────────────────────────────────────────────────────
         while step < max_steps:
