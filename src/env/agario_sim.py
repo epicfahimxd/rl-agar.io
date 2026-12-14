@@ -298,6 +298,8 @@ class AgarIOEnv(gym.Env):
         self.bots: List[BotCell] = []
         self.food: np.ndarray = np.zeros((0, 3))  # [x, y, mass]
         self.step_count = 0
+        # Previous-step bot positions for escape/hunt reward shaping
+        self._prev_bot_dists: dict = {}  # id(bot) -> distance to player centroid
 
     # ------------------------------------------------------------------
     # Core gymnasium interface
@@ -335,6 +337,7 @@ class AgarIOEnv(gym.Env):
 
         self._spawn_food(self.num_food)
         self._prev_log_mass = math.log(self._total_player_mass())
+        self._prev_bot_dists = {}  # reset per-bot distance tracking
         return self._get_obs(), {}
 
     def step(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict]:
@@ -378,7 +381,9 @@ class AgarIOEnv(gym.Env):
         reward = cur_log - prev_log
 
         if died:
-            reward = -2.0
+            # Death penalty scales with mass lost — dying when big hurts more
+            mass_penalty = min(math.log(max(cur_mass, 1.0) + 1) / 2.0, 3.0)
+            reward = -5.0 - mass_penalty
 
         # Small survival bonus
         reward += 0.001
@@ -388,23 +393,50 @@ class AgarIOEnv(gym.Env):
         if eaten_bot_count > 0 and not died:
             reward += 0.5 * eaten_bot_count
 
-        # --- Penalty: proximity to threats (cells bigger than player) ---
-        if not died and self.player_cells:
+        # ── Threat / escape / hunt reward shaping ─────────────────────────────
+        if self.player_cells:
             cx = sum(pc.x for pc in self.player_cells) / len(self.player_cells)
             cy = sum(pc.y for pc in self.player_cells) / len(self.player_cells)
+
+            escape_delta  = 0.0   # net reward from moving away from threats
+            hunt_delta    = 0.0   # net reward from closing on prey
+            danger_penalty = 0.0  # exponential close-range penalty
+
             for bot in self.bots:
                 if bot.mass <= 0:
                     continue
+                bot_id = id(bot)
+                cur_dist  = math.hypot(bot.x - cx, bot.y - cy)
+                prev_dist = self._prev_bot_dists.get(bot_id, cur_dist)
+                self._prev_bot_dists[bot_id] = cur_dist
                 mass_ratio = bot.mass / max(cur_mass, 1.0)
-                if mass_ratio > 1.25:  # bot is bigger than us (can eat us)
-                    dist = math.hypot(bot.x - cx, bot.y - cy)
-                    # Danger zone: within 300 units
-                    if dist < 300:
-                        # Penalty scales with: how much bigger they are × how close they are
-                        # Super big bots (mass_ratio > 5) give a massive penalty
-                        closeness = 1.0 - dist / 300.0  # 0..1
-                        size_threat = min(mass_ratio / 2.0, 5.0)  # caps at 5×
-                        reward -= 0.08 * closeness * size_threat
+
+                if mass_ratio > 1.25:
+                    # ── THREAT: bot can eat us ───────────────────────────────
+                    eat_range = mass_to_radius(bot.mass) + mass_to_radius(cur_mass)
+                    danger_zone = max(eat_range * 4, 150)  # 4× eat-radius
+
+                    # 1. Escape reward: moving away from threat = good
+                    dist_delta = cur_dist - prev_dist  # positive = moved away
+                    weight = min(mass_ratio / 2.0, 4.0) * max(0, 1.0 - cur_dist / 600.0)
+                    escape_delta += 0.04 * np.clip(dist_delta / 60.0, -1, 1) * weight
+
+                    # 2. Exponential danger penalty: (closeness²) spikes near eat range
+                    if cur_dist < danger_zone:
+                        closeness = 1.0 - cur_dist / danger_zone  # 0→1 as we approach
+                        size_factor = min(mass_ratio / 2.0, 5.0)
+                        danger_penalty += 0.25 * (closeness ** 2) * size_factor
+
+                elif cur_mass > bot.mass * 1.25 and not died:
+                    # ── PREY: we can eat this bot ────────────────────────────
+                    if cur_dist < 500:
+                        approach = prev_dist - cur_dist  # positive = getting closer
+                        hunt_delta += 0.015 * np.clip(approach / 60.0, -0.5, 1.0)
+
+            if not died:
+                reward += float(np.clip(escape_delta, -0.4, 0.4))
+                reward += float(np.clip(hunt_delta,   -0.1, 0.2))
+                reward -= float(np.clip(danger_penalty, 0, 2.0))
 
         terminated = died
         truncated = self.step_count >= self.max_steps
