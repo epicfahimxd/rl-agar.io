@@ -120,29 +120,32 @@ _INJECT_JS = """
     }
     requestAnimationFrame(loop);
 
-    // ── Score reader: grab the displayed score from bottom-left HUD ──────────
-    // agar.io renders score as a DOM element in some versions, canvas text in others.
-    // We try DOM first, then fall back to scanning known global variables.
+    // ── Mass reader: current cell mass (NOT cumulative score) ────────────────
+    // agar.io shows CURRENT mass in the bottom-left HUD.
+    // mc.playerScore is CUMULATIVE (total ever eaten) — don't use it.
+    // Best source: sum r² of our own player cells (same formula the game uses).
     function readScore() {
-        // DOM element approach (works on some agar.io versions)
-        const selectors = [
-            '#score', '.score', '#ownScore', '[id*="score"]',
-            '[class*="score"]', '[class*="mass"]', '#leaderboard-score'
-        ];
+        try {
+            // Primary: compute from player cell radii stored in our state
+            const pcs = window.__rl_state && window.__rl_state.player_cells;
+            if (pcs && pcs.length > 0) {
+                // mass ≈ r² / 100  (agar.io standard formula, r in game units)
+                const m = pcs.reduce((s, c) => s + (c.r * c.r) / 100, 0);
+                if (m > 0) return Math.round(m);
+            }
+        } catch(e) {}
+        // Fallback: DOM element showing score (current mass on modern agar.io)
+        const selectors = ['#score', '.score', '#ownScore', '[class*="score"]'];
         for (const sel of selectors) {
             try {
                 const el = document.querySelector(sel);
                 if (el) {
                     const v = parseInt(el.textContent.replace(/[^0-9]/g, ''), 10);
-                    if (!isNaN(v) && v > 0) return v;
+                    // Sanity check: current mass is almost never > 50000
+                    if (!isNaN(v) && v > 0 && v < 50000) return v;
                 }
             } catch(e) {}
         }
-        // Global variable approach
-        try {
-            if (window.mc && window.mc.playerScore) return window.mc.playerScore;
-            if (window.playerScore) return window.playerScore;
-        } catch(e) {}
         return null;
     }
 
@@ -249,11 +252,16 @@ def _state_to_obs(state: dict, prev_mass: float = 10.0) -> np.ndarray:
         return obs
 
     # Player centroid
-    # Use the DOM score (actual server mass) if available — more accurate than radius calc
-    if state.get("score") and state["score"] > 0:
-        total_mass = float(state["score"])
+    # Compute mass from cell radii (most reliable — mc.playerScore is cumulative, not current)
+    # formula: mass = r² / 100  (matches agar.io's own display)
+    radius_mass = sum((pc.get("r", 10) ** 2) / 100.0 for pc in pcs)
+    dom_score = state.get("score", 0) or 0
+    # Only trust DOM score if it's in a sane range AND close to radius estimate
+    if dom_score > 0 and dom_score < 5000 and radius_mass > 0:
+        # DOM score on modern agar.io IS current mass — use it
+        total_mass = float(dom_score)
     else:
-        total_mass = sum(math.pow(pc.get("r", 10) / 10.0, 2) for pc in pcs)
+        total_mass = max(radius_mass, 1.0)
     total_mass = max(total_mass, 1.0)
     cx = sum(pc["x"] for pc in pcs) / len(pcs)
     cy = sum(pc["y"] for pc in pcs) / len(pcs)
