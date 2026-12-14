@@ -253,14 +253,18 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                             png = await asyncio.wait_for(page.screenshot(type="jpeg", quality=50), timeout=4)
                             cv_state = cv_extract(png)
                             if cv_state and cv_state.get("player_cells"):
-                                if cv_state["player_cells"][0].get("r", 0) > 8:
+                                # Require a realistically large player cell (r > 20px)
+                                # AND at least some food dots visible — loading screen has neither
+                                has_big_cell = cv_state["player_cells"][0].get("r", 0) > 20
+                                has_food = len(cv_state.get("food", [])) >= 3
+                                if has_big_cell and has_food:
                                     print(f"[loop] CV: in game (attempt {attempt+1})")
                                     in_game = True
                                     break
                         except Exception:
                             pass
-                    # Method 3: just proceed after 8s — game loop handles bad state
-                    if tick >= 7:
+                    # Method 3: proceed after 15s — longer wait reduces loading-screen false positives
+                    if tick >= 15:
                         print(f"[loop] Assuming in game after wait (attempt {attempt+1})")
                         in_game = True
                         break
@@ -584,15 +588,19 @@ async def _main_loop():
         cycle += 1
         print(f"\n{'#'*55}\n# CYCLE {cycle}\n{'#'*55}")
 
-        await push({"phase": "eval", "cycle": cycle, "tier": tier,
-                    "tier_label": TIERS[tier]["label"],
-                    "status": f"Cycle {cycle} · starting eval…"})
-
-        # 1. Evaluate
-        stats = await run_eval(args.model, args.eval_episodes, cycle)
+        # 1. Evaluate (skip if --train-only)
+        if args.train_only:
+            stats = {"avg_steps": 999, "avg_mass": 9999}  # assume good, train at current tier
+            reason = f"train-only mode → tier {tier} ({TIERS[tier]['label']})"
+        else:
+            await push({"phase": "eval", "cycle": cycle, "tier": tier,
+                        "tier_label": TIERS[tier]["label"],
+                        "status": f"Cycle {cycle} · starting eval…"})
+            stats = await run_eval(args.model, args.eval_episodes, cycle)
 
         # 2. Pick tier
-        tier, reason = pick_tier(stats, tier)
+        if not args.train_only:
+            tier, reason = pick_tier(stats, tier)
 
         # Track consecutive good cycles → activate self-play when consistently good
         if stats["avg_steps"] >= GOOD and stats["avg_mass"] >= MASS_GOOD:
@@ -903,6 +911,7 @@ def main():
     p.add_argument("--loops",         type=int, default=0, help="0=forever")
     p.add_argument("--start-tier",    type=int, default=1)
     p.add_argument("--eval-only",        action="store_true")
+    p.add_argument("--train-only",       action="store_true", help="Skip real-game eval, just train in sim continuously")
     p.add_argument("--force-self-play",  action="store_true", help="Always use self-play training")
     p.add_argument("--self-play-frac",   type=float, default=0.5, help="Fraction of bots using policy (default 0.5)")
     p.add_argument("--port",             type=int, default=7862)

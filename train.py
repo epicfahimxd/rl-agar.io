@@ -44,7 +44,7 @@ def parse_args():
     p.add_argument("--gamma", type=float, default=0.99, help="Discount factor")
     p.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
     p.add_argument("--clip-coef", type=float, default=0.2, help="PPO clip coefficient")
-    p.add_argument("--entropy-coef", type=float, default=0.01, help="Entropy bonus")
+    p.add_argument("--entropy-coef", type=float, default=0.003, help="Entropy bonus")
     p.add_argument("--hidden-dim", type=int, default=256, help="Network hidden dim")
     p.add_argument("--save-interval", type=int, default=100_000, help="Checkpoint every N steps")
     p.add_argument("--log-interval", type=int, default=10_000, help="Log every N steps")

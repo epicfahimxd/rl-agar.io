@@ -300,6 +300,7 @@ class AgarIOEnv(gym.Env):
         self.step_count = 0
         # Previous-step bot positions for escape/hunt reward shaping
         self._prev_bot_dists: dict = {}  # id(bot) -> distance to player centroid
+        self._prev_action: int = -1       # for momentum reward (penalise sudden reversals)
 
     # ------------------------------------------------------------------
     # Core gymnasium interface
@@ -337,7 +338,8 @@ class AgarIOEnv(gym.Env):
 
         self._spawn_food(self.num_food)
         self._prev_log_mass = math.log(self._total_player_mass())
-        self._prev_bot_dists = {}  # reset per-bot distance tracking
+        self._prev_bot_dists = {}
+        self._prev_action = -1
         return self._get_obs(), {}
 
     def step(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict]:
@@ -451,6 +453,17 @@ class AgarIOEnv(gym.Env):
         else:
             # Dead — still add growth reward (negative, since mass dropped)
             reward += growth_reward
+
+        # ── Momentum reward: penalise sudden direction reversals ──────────────
+        # Circles happen because the policy flips between two equidistant pellets.
+        # A small penalty for near-180° reversals encourages committed trajectories.
+        if not died and action < N_DIR and self._prev_action >= 0 and self._prev_action < N_DIR:
+            prev_dx, prev_dy = DIR_VECTORS[self._prev_action]
+            cur_dx,  cur_dy  = DIR_VECTORS[action]
+            dot = prev_dx * cur_dx + prev_dy * cur_dy  # -1 (reversal) → +1 (same dir)
+            if dot < -0.5:  # near-reversal (135°–180° turn)
+                reward -= 0.003
+        self._prev_action = action
 
         terminated = died
         truncated = self.step_count >= self.max_steps
