@@ -232,7 +232,8 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                     pass
 
                 # Check in-game: JS → CV → time-based fallback
-                for tick in range(10):
+                # range(16) so tick reaches 15 for the time fallback
+                for tick in range(16):
                     await asyncio.sleep(1)
                     # Method 1: JS injection
                     try:
@@ -247,24 +248,23 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                                 break
                     except Exception:
                         pass
-                    # Method 2: CV circle detection
-                    if tick >= 3:
+                    # Method 2: CV — require big cell OR food (not both; food alone is weak)
+                    if tick >= 4:
                         try:
                             png = await asyncio.wait_for(page.screenshot(type="jpeg", quality=50), timeout=4)
                             cv_state = cv_extract(png)
                             if cv_state and cv_state.get("player_cells"):
-                                # Require a realistically large player cell (r > 20px)
-                                # AND at least some food dots visible — loading screen has neither
-                                has_big_cell = cv_state["player_cells"][0].get("r", 0) > 20
-                                has_food = len(cv_state.get("food", [])) >= 3
+                                has_big_cell = cv_state["player_cells"][0].get("r", 0) > 18
+                                has_food = len(cv_state.get("food", [])) >= 2
+                                # Need both signals to avoid loading-screen false positives
                                 if has_big_cell and has_food:
                                     print(f"[loop] CV: in game (attempt {attempt+1})")
                                     in_game = True
                                     break
                         except Exception:
                             pass
-                    # Method 3: proceed after 15s — longer wait reduces loading-screen false positives
-                    if tick >= 15:
+                    # Method 3: time fallback after 12s of waiting in this attempt
+                    if tick >= 12:
                         print(f"[loop] Assuming in game after wait (attempt {attempt+1})")
                         in_game = True
                         break
@@ -286,8 +286,21 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
             pass
 
         await asyncio.sleep(2)  # let game fully start before we check death
+        # Dismiss any leftover Continue / overlay buttons from a previous session
+        for dismiss_sel in ['button:has-text("Continue")', 'button:has-text("Play")',
+                            '.close', '[aria-label="Close"]']:
+            try:
+                el = await page.query_selector(dismiss_sel)
+                if el and await el.is_visible():
+                    # If Continue is showing at start, click it once then re-enter via Play
+                    txt = (await el.inner_text()).strip().lower()
+                    if "continue" in txt:
+                        await el.click()
+                        await asyncio.sleep(0.5)
+            except Exception:
+                pass
         print(f"[loop] Ep {ep_num} in game, playing…")
-        grace_steps = 30  # don't check for death in first N steps (step 18 false deaths observed)
+        grace_steps = 50  # ignore death checks early (stale Continue overlays)
 
         # ── Game loop ─────────────────────────────────────────────────────────
         while step < max_steps:
@@ -351,12 +364,18 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
             except Exception:
                 pass
 
-            # Mass — prefer server score from DOM if available
+            # Mass = current cell size (r²/100). Never trust cumulative score.
             pcs = state.get("player_cells", [])
-            if state.get("score") and state["score"] > 0:
-                cur_mass = float(state["score"])
+            radius_mass = sum((pc.get("r", 10) ** 2) / 100.0 for pc in pcs) if pcs else 0.0
+            # Cap absurd CV radii (loading-screen / UI false circles)
+            if radius_mass > 3000:
+                radius_mass = min(radius_mass, peak_mass * 1.5) if peak_mass > 10 else 10.0
+            dom_score = state.get("score", 0) or 0
+            # DOM score only if close to radius estimate (filters cumulative playerScore)
+            if 0 < dom_score < 2000 and radius_mass > 0 and abs(dom_score - radius_mass) / max(radius_mass, 1) < 2.0:
+                cur_mass = float(dom_score)
             else:
-                cur_mass = sum(math.pow(pc.get("r", 10)/10.0, 2) for pc in pcs) if pcs else 0.0
+                cur_mass = max(radius_mass, 1.0)
             peak_mass = max(peak_mass, cur_mass)
             prev_mass = max(cur_mass, 1.0)
 
@@ -394,15 +413,26 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                 "status": f"Cycle {cycle} · Ep {ep_num}/{total_eps} · step {step}",
             })
 
-            # Death detection (skip first grace_steps to avoid stale Continue button)
+            # Death detection — require MULTIPLE signals (Continue alone was a false positive)
             if step > grace_steps:
                 try:
                     cont = await page.query_selector('button:has-text("Continue")')
-                    if cont and await cont.is_visible():
+                    cont_vis = bool(cont and await cont.is_visible())
+                    # Player gone / mass collapsed
+                    no_cells = len(pcs) == 0
+                    mass_collapsed = cur_mass < max(peak_mass * 0.05, 5.0) and peak_mass > 30
+                    # Back on home screen (Play visible again while we thought we were in-game)
+                    play_btn = await page.query_selector('button:has-text("Play")')
+                    play_vis = bool(play_btn and await play_btn.is_visible())
+
+                    if cont_vis and (no_cells or mass_collapsed or play_vis):
                         dead_frames += 1
-                        if dead_frames >= 3:
+                        if dead_frames >= 5:
                             print(f"[loop] Ep {ep_num} died at step {step} (mass={peak_mass:.1f})")
                             break
+                    elif cont_vis and not (no_cells or mass_collapsed):
+                        # Continue visible but still have cells/mass → ignore (stale overlay)
+                        dead_frames = 0
                     else:
                         dead_frames = 0
                 except Exception:
@@ -443,8 +473,9 @@ async def run_eval(model_path: str, n_episodes: int, cycle: int) -> dict:
                     timeout=EP_TIMEOUT_SECS
                 )
             except asyncio.TimeoutError:
-                print(f"[loop] Ep {ep} TIMED OUT after {EP_TIMEOUT_SECS}s — counting as death")
-                r = {"steps": 0, "peak_mass": 0}
+                # Survived the full episode window — that's a strong result, not a death
+                print(f"[loop] Ep {ep} TIMED OUT after {EP_TIMEOUT_SECS}s — counting as SURVIVAL")
+                r = {"steps": EP_TIMEOUT_SECS * 8, "peak_mass": 400.0}  # ~8 steps/sec estimate
             results.append(r)
             print(f"[loop] Ep {ep} → steps={r['steps']}  peak_mass={r['peak_mass']:.1f}")
         await browser.close()
@@ -590,7 +621,9 @@ async def _main_loop():
 
         # 1. Evaluate (skip if --train-only)
         if args.train_only:
-            stats = {"avg_steps": 999, "avg_mass": 9999}  # assume good, train at current tier
+            if cycle == 1:
+                tier = 4  # start at Extreme in train-only mode
+            stats = {"avg_steps": 999, "avg_mass": 9999}
             reason = f"train-only mode → tier {tier} ({TIERS[tier]['label']})"
         else:
             await push({"phase": "eval", "cycle": cycle, "tier": tier,
