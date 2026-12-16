@@ -389,14 +389,15 @@ class AgarIOEnv(gym.Env):
         else:
             reward = 0.0
 
-        # Small survival bonus
-        reward += 0.001
+        # Small survival bonus (kept tiny — growth should dominate)
+        reward += 0.0005
 
-        # --- Bonus: eating a bot ---
+        # --- Bonus: eating a bot (punch up = grow fast) ---
         if eaten_bot_count > 0 and not died:
-            reward += 0.5 * eaten_bot_count
+            reward += 0.8 * eaten_bot_count
 
         # ── Threat / escape / hunt reward shaping ─────────────────────────────
+        # Rebalanced: stronger growth/hunt, weaker escape so bot farms instead of camping.
         if self.player_cells:
             cx = sum(pc.x for pc in self.player_cells) / len(self.player_cells)
             cy = sum(pc.y for pc in self.player_cells) / len(self.player_cells)
@@ -405,6 +406,7 @@ class AgarIOEnv(gym.Env):
             hunt_delta     = 0.0
             danger_penalty = 0.0
             danger_level   = 0.0  # 0=safe, 1=imminent death — suppresses food reward
+            food_approach  = 0.0
 
             for bot in self.bots:
                 if bot.mass <= 0:
@@ -418,41 +420,69 @@ class AgarIOEnv(gym.Env):
                 if mass_ratio > 1.25:
                     # ── THREAT: this bot can eat us ──────────────────────────
                     eat_range  = mass_to_radius(bot.mass) + mass_to_radius(cur_mass)
-                    danger_zone = max(eat_range * 4, 150)
+                    danger_zone = max(eat_range * 3.5, 120)  # tighter than before
 
-                    # Danger level: 0 when far, →1 as we enter eat range
+                    # Danger level: only ramps when truly close
                     if cur_dist < danger_zone:
                         closeness   = 1.0 - cur_dist / danger_zone
                         size_factor = min(mass_ratio / 2.0, 5.0)
                         danger_level = max(danger_level, closeness * min(mass_ratio / 3.0, 1.0))
+                        danger_penalty += 0.18 * (closeness ** 2) * size_factor
 
-                        # Exponential danger penalty (spikes near eat range)
-                        danger_penalty += 0.25 * (closeness ** 2) * size_factor
-
-                    # Escape reward: reward for moving away, penalise closing in
-                    dist_delta = cur_dist - prev_dist  # positive = moved away ✓
-                    weight = min(mass_ratio / 2.0, 4.0) * max(0, 1.0 - cur_dist / 600.0)
-                    escape_delta += 0.05 * float(np.clip(dist_delta / 60.0, -1, 1)) * weight
+                    # Escape: weaker so it doesn't dominate farming
+                    dist_delta = cur_dist - prev_dist
+                    weight = min(mass_ratio / 2.0, 3.0) * max(0, 1.0 - cur_dist / 450.0)
+                    escape_delta += 0.025 * float(np.clip(dist_delta / 60.0, -1, 1)) * weight
 
                 elif cur_mass > bot.mass * 1.25 and not died:
-                    # ── PREY: we can eat this bot ────────────────────────────
-                    if cur_dist < 500:
-                        approach = prev_dist - cur_dist  # positive = closing ✓
-                        hunt_delta += 0.015 * float(np.clip(approach / 60.0, -0.5, 1.0))
+                    # ── PREY: chase edible bots harder ───────────────────────
+                    if cur_dist < 550:
+                        approach = prev_dist - cur_dist
+                        hunt_delta += 0.04 * float(np.clip(approach / 60.0, -0.5, 1.0))
+
+            # Dense food pathing: reward closing on nearest pellet
+            if not died and len(self.food) > 0:
+                diffs = self.food[:, :2] - np.array([cx, cy])
+                dists = np.hypot(diffs[:, 0], diffs[:, 1])
+                nearest = float(dists.min())
+                prev_food = self._prev_bot_dists.get("_food", nearest)
+                self._prev_bot_dists["_food"] = nearest
+                food_approach = 0.02 * float(np.clip((prev_food - nearest) / 40.0, -0.5, 1.0))
 
             if not died:
-                # KEY FIX: food reward is suppressed by danger_level
-                # Safe (0): 100% food reward.  Imminent death (1): only 5% food reward.
-                # This eliminates the stagger — survival ALWAYS wins over food.
-                food_scale = 1.0 - 0.95 * danger_level
+                # Growth amplified; food only soft-suppressed in real danger
+                # Safe: 1.5× growth.  Imminent death: still 0.4× (was 0.05×)
+                food_scale = 1.5 * (1.0 - 0.60 * danger_level)
                 reward += growth_reward * food_scale
+                reward += food_approach
 
-                reward += float(np.clip(escape_delta,   -0.5, 0.5))
-                reward += float(np.clip(hunt_delta,     -0.1, 0.2))
-                reward -= float(np.clip(danger_penalty,  0.0, 2.5))
+                reward += float(np.clip(escape_delta,   -0.25, 0.25))
+                reward += float(np.clip(hunt_delta,     -0.15, 0.4))
+                reward -= float(np.clip(danger_penalty,  0.0, 1.8))
         else:
-            # Dead — still add growth reward (negative, since mass dropped)
             reward += growth_reward
+
+        # ── Wall / corner penalty ─────────────────────────────────────────────
+        # Escape shaping pushes the bot toward map edges (fewer threats there),
+        # which teaches "hug the wall until eaten". Penalise being near borders.
+        if not died and self.player_cells:
+            cx = sum(pc.x for pc in self.player_cells) / len(self.player_cells)
+            cy = sum(pc.y for pc in self.player_cells) / len(self.player_cells)
+            wall_margin = 250.0
+            dist_left   = cx
+            dist_right  = self.map_size - cx
+            dist_top    = cy
+            dist_bottom = self.map_size - cy
+            min_wall = min(dist_left, dist_right, dist_top, dist_bottom)
+            if min_wall < wall_margin:
+                # 0 at margin edge → 1 at the wall; squared so corners hurt more
+                closeness = 1.0 - min_wall / wall_margin
+                reward -= 0.04 * (closeness ** 2)
+                # Extra penalty if stuck in a corner (two walls close)
+                near_walls = sum(1 for d in (dist_left, dist_right, dist_top, dist_bottom)
+                                 if d < wall_margin)
+                if near_walls >= 2:
+                    reward -= 0.06 * closeness
 
         # ── Momentum reward: penalise sudden direction reversals ──────────────
         # Circles happen because the policy flips between two equidistant pellets.

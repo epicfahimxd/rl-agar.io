@@ -18,6 +18,7 @@ Usage:
 
 Then open http://127.0.0.1:7862 to watch.
 """
+from __future__ import annotations
 
 import argparse
 import asyncio
@@ -167,7 +168,8 @@ def cv_extract(png_bytes: bytes) -> dict | None:
 # ── Single eval episode ───────────────────────────────────────────────────────
 
 async def eval_episode(browser, agent, ep_num: int, cycle: int,
-                       total_eps: int, max_steps: int = 6000) -> dict:
+                       total_eps: int, max_steps: int = 6000,
+                       live_stats: dict | None = None) -> dict:
     ctx = await browser.new_context(
         viewport={"width": W, "height": H}, user_agent=UA)
     page = await ctx.new_page()
@@ -180,6 +182,9 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
     peak_mass = 10.0
     prev_mass = 10.0
     dead_frames = 0
+    if live_stats is not None:
+        live_stats["peak_mass"] = peak_mass
+        live_stats["steps"] = 0
     # Smooth mouse position (lerp toward target each frame)
     smooth_x, smooth_y = W // 2, H // 2
 
@@ -378,6 +383,9 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                 cur_mass = max(radius_mass, 1.0)
             peak_mass = max(peak_mass, cur_mass)
             prev_mass = max(cur_mass, 1.0)
+            if live_stats is not None:
+                live_stats["peak_mass"] = peak_mass
+                live_stats["steps"] = step
 
             # Build radar data (threats + food relative to player centre)
             px = pcs[0]["x"] if pcs else W / 2
@@ -429,6 +437,14 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                         dead_frames += 1
                         if dead_frames >= 5:
                             print(f"[loop] Ep {ep_num} died at step {step} (mass={peak_mass:.1f})")
+                            # Auto-dismiss death screen so the next episode can start cleanly
+                            # (don't wait for a human to press Continue)
+                            try:
+                                if cont:
+                                    await cont.click()
+                                    await asyncio.sleep(0.6)
+                            except Exception:
+                                pass
                             break
                     elif cont_vis and not (no_cells or mass_collapsed):
                         # Continue visible but still have cells/mass → ignore (stale overlay)
@@ -467,17 +483,25 @@ async def run_eval(model_path: str, n_episodes: int, cycle: int) -> dict:
                   "--disable-blink-features=AutomationControlled"])
         for ep in range(1, n_episodes + 1):
             print(f"[loop] Ep {ep} starting (timeout={EP_TIMEOUT_SECS}s)…")
+            live = {"peak_mass": 10.0, "steps": 0}
             try:
                 r = await asyncio.wait_for(
-                    eval_episode(browser, agent, ep, cycle, n_episodes),
+                    eval_episode(browser, agent, ep, cycle, n_episodes, live_stats=live),
                     timeout=EP_TIMEOUT_SECS
                 )
             except asyncio.TimeoutError:
-                # Survived the full episode window — that's a strong result, not a death
-                print(f"[loop] Ep {ep} TIMED OUT after {EP_TIMEOUT_SECS}s — counting as SURVIVAL")
-                r = {"steps": EP_TIMEOUT_SECS * 8, "peak_mass": 400.0}  # ~8 steps/sec estimate
+                # Survived the full window — use REAL peak mass tracked during the episode
+                print(f"[loop] Ep {ep} TIMED OUT after {EP_TIMEOUT_SECS}s — counting as SURVIVAL "
+                      f"(real peak_mass={live['peak_mass']:.1f})")
+                r = {"steps": max(live["steps"], EP_TIMEOUT_SECS * 8),
+                     "peak_mass": float(live["peak_mass"])}
             results.append(r)
             print(f"[loop] Ep {ep} → steps={r['steps']}  peak_mass={r['peak_mass']:.1f}")
+            await push({
+                "phase": "eval", "cycle": cycle, "ep": ep,
+                "status": f"Ep {ep} done → starting next…" if ep < n_episodes else f"Eval complete",
+            })
+            await asyncio.sleep(1.0)  # brief pause so Continue/respawn isn't raced
         await browser.close()
 
     avg_steps  = float(np.mean([r["steps"]     for r in results]))

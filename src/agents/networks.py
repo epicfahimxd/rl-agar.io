@@ -3,6 +3,7 @@ Neural network architectures for the Agar.io RL agent.
 
 ActorCritic: shared trunk → actor head (policy) + critic head (value)
 """
+from __future__ import annotations
 
 import torch
 import torch.nn as nn
