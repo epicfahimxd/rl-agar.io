@@ -32,7 +32,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
 sys.path.insert(0, str(Path(__file__).parent))
-from src.env.agario_sim import OBS_DIM, N_ACTIONS, N_DIR, DIR_VECTORS
+from src.env.agario_sim import OBS_DIM, N_ACTIONS, N_DIR, DIR_VECTORS, Trail
 from src.env.agario_real import _INJECT_JS, _state_to_obs
 from src.agents.ppo import PPOAgent
 
@@ -367,6 +367,7 @@ async def bot_loop(args):
                 continue
 
             prev_mass = 10.0
+            trail = Trail()
             step = 0
             dead_frames = 0
             smooth_x, smooth_y = W // 2, H // 2
@@ -420,7 +421,8 @@ async def bot_loop(args):
                     continue
 
                 # ── Build observation & choose action ─────────────────────────
-                obs = _state_to_obs(state, prev_mass)
+                obs = _state_to_obs(state, prev_mass, trail,
+                                old_sight=agent.trained_inputs < OBS_DIM)
                 obs_t = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
                 with torch.no_grad():
                     # Always greedy — argmax gives clean decisive movement
@@ -430,6 +432,7 @@ async def bot_loop(args):
                 try:
                     if action < N_DIR:
                         dx, dy = DIR_VECTORS[action]
+                        trail.add(dx, dy)
                         target_x = W / 2 + dx * 200
                         target_y = H / 2 + dy * 200
                         smooth_x = smooth_x + (target_x - smooth_x) * 0.5

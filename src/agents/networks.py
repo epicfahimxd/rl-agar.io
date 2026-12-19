@@ -19,42 +19,64 @@ def layer_init(layer: nn.Linear, std: float = np.sqrt(2), bias_const: float = 0.
     return layer
 
 
+#== TUNABLES are marked "#==". Changing any layer size or count means old checkpoints
+#== will not load. This is the network train.py uses.
 class ActorCritic(nn.Module):
     """
     Shared-trunk actor-critic for discrete action spaces.
     Uses orthogonal initialization for stability.
     """
 
-    def __init__(self, obs_dim: int, action_dim: int, hidden_dim: int = 256):
+    def __init__(self, obs_dim: int, action_dim: int, hidden_dim: int = 256,
+                 dropout: float = 0.0):
         super().__init__()
+        self.dropout = dropout  #== share of each hidden layer dropped while learning: CLI --dropout
 
+        #== Activation (nn.Tanh) is tunable too, e.g. nn.ReLU
         # Shared feature extractor
         self.trunk = nn.Sequential(
-            layer_init(nn.Linear(obs_dim, hidden_dim)),
+            layer_init(nn.Linear(obs_dim, hidden_dim)),  #== layer 1 width: CLI --hidden-dim (256)
             nn.Tanh(),
-            layer_init(nn.Linear(hidden_dim, hidden_dim)),
+            layer_init(nn.Linear(hidden_dim, hidden_dim)),  #== layer 2 width; copy this pair of lines to go deeper
             nn.Tanh(),
-            layer_init(nn.Linear(hidden_dim, hidden_dim // 2)),
+            layer_init(nn.Linear(hidden_dim, hidden_dim // 2)),  #== layer 3 width (128)
             nn.Tanh(),
         )
 
         # Policy head: smaller std init → near-uniform initial policy
-        self.actor = layer_init(nn.Linear(hidden_dim // 2, action_dim), std=0.01)
+        self.actor = layer_init(nn.Linear(hidden_dim // 2, action_dim), std=0.01)  #== std: small = starts near-random
 
         # Value head: std=1 for value
-        self.critic = layer_init(nn.Linear(hidden_dim // 2, 1), std=1.0)
+        self.critic = layer_init(nn.Linear(hidden_dim // 2, 1), std=1.0)  #== std: initial value scale
+
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        """The trunk, with dropout after each hidden layer in train mode only. Dropout is
+        not a trunk layer because that would rename the weights in saved models."""
+        if not (self.training and self.dropout > 0):
+            return self.trunk(x)
+        for layer in self.trunk:
+            x = layer(x)
+            if not isinstance(layer, nn.Linear):
+                x = F.dropout(x, self.dropout)
+        return x
 
     def get_value(self, x: torch.Tensor) -> torch.Tensor:
-        return self.critic(self.trunk(x))
+        return self.critic(self.features(x))
 
     def get_action_and_value(
         self,
         x: torch.Tensor,
         action: torch.Tensor | None = None,
+        even_mix: float = 0.0,
     ):
-        features = self.trunk(x)
+        """even_mix is the share of the choice spread evenly over all actions (0 = none)."""
+        features = self.features(x)
         logits = self.actor(features)
-        dist = Categorical(logits=logits)
+        if even_mix > 0:
+            learned = F.softmax(logits, dim=-1)
+            dist = Categorical(probs=(1 - even_mix) * learned + even_mix / logits.shape[-1])
+        else:
+            dist = Categorical(logits=logits)
         if action is None:
             action = dist.sample()
         log_prob = dist.log_prob(action)
@@ -63,6 +85,7 @@ class ActorCritic(nn.Module):
         return action, log_prob, entropy, value
 
 
+#== UNUSED: a version with memory. train.py and ppo.py would need changes to use it
 class ActorCriticLSTM(nn.Module):
     """
     LSTM-based actor-critic for recurrent policy (useful for partial observability).

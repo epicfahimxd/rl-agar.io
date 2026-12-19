@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>Agar.io agents, training live</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { background: #0b0c0f; color: #efefef; font: 14px/1.4 system-ui, sans-serif; padding: 0 14px 40px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 18px; padding: 14px 4px; }
+  h1 { font-size: 18px; font-weight: 600; } h2 { font-size: 15px; font-weight: 600; margin: 26px 4px 10px; }
+  #state { color: #b4b4b4; }
+  #state.live::before { content: "● "; color: #0aac23; } #state.old::before { content: "■ "; color: #b4b4b4; }
+  #grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .agent { border-radius: 8px; border-top: 3px solid var(--c); background: #12151b; overflow: hidden; }
+  .screen { position: relative; aspect-ratio: 16 / 9; }
+  .screen > canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .tag { position: absolute; background: #0b0d12d9; border-radius: 6px; padding: 5px 10px; }
+  .name { top: 8px; left: 8px; } .name b { color: var(--c); font-size: 16px; } .name span { color: #b4b4b4; margin-left: 6px; }
+  .mass { top: 8px; right: 8px; text-align: right; color: #b4b4b4; font-size: 11px; }
+  .mass b { display: block; color: #efefef; font-size: 22px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .policy { right: 8px; bottom: 8px; padding: 6px; } .policy canvas { display: block; width: 116px; height: 116px; }
+  dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 6px 10px; padding: 10px 12px; }
+  dt { color: #b4b4b4; font-size: 11px; } dd { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .chart { background: #12151b; border-radius: 8px; padding: 12px 14px; } .chart h3 { font-size: 14px; font-weight: 600; } .chart p { color: #b4b4b4; font-size: 12px; min-height: 1.4em; }
+  .chart canvas { width: 100%; height: 220px; display: block; margin-top: 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 4px 10px; } .legend span::before { content: ""; display: inline-block; width: 16px; height: 3px; border-radius: 2px; background: var(--c); vertical-align: middle; margin-right: 7px; }
+  nav { margin-left: auto; display: flex; gap: 16px; } a { color: #7ab8f5; } section, #grid { scroll-margin-top: 12px; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; } :focus-visible { outline: 2px solid #7ab8f5; outline-offset: 2px; }
+  #filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 4px 10px; } #filters button { border: 1px solid #39404c; border-radius: 99px; padding: 5px 13px; color: #b4b4b4; }
+  #filters button[aria-pressed=true] { background: #efefef; border-color: #efefef; color: #0b0c0f; }
+  .note { color: #b4b4b4; font-size: 12px; margin: 8px 4px 0; max-width: 90ch; }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; background: #12151b; border-radius: 8px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid #1f242d; } th.l, td.l { text-align: left; }
+  thead th { position: sticky; top: 0; z-index: 2; background: #191d25; padding: 0; font-weight: 500; font-size: 12px; } thead button, thead span { color: #b4b4b4; padding: 9px 10px; width: 100%; text-align: inherit; display: block; }
+  thead [aria-sort] button { color: #efefef; } th[aria-sort=ascending] button::after { content: " ▲"; } th[aria-sort=descending] button::after { content: " ▼"; }
+  tbody th { position: sticky; left: 0; background: #12151b; z-index: 1; font-weight: 600; } thead th:first-child { left: 0; z-index: 3; } tbody th button { text-align: left; font-weight: 600; } tbody th button::before { content: "▸ "; color: #b4b4b4; } tbody th button[aria-expanded=true]::before { content: "▾ "; }
+  tr.row { cursor: pointer; } tr.row:hover > * { background: #1a1f28; } td svg { display: block; width: 96px; height: 24px; }
+  .st::before { margin-right: 6px; } .st.on::before { content: "●"; color: #0aac23; } .st.wait::before { content: "○"; color: #d28e05; } .st.off { color: #b4b4b4; } .st.off::before { content: "■"; }
+  td.more { padding: 4px 12px 14px; white-space: normal; text-align: left; } td.more > div { position: sticky; left: 12px; max-width: calc(100vw - 54px); } td.more dl { padding: 8px 0 12px; } td.more .charts canvas { height: 170px; } td.more .chart { background: #0d1015; }
+  @media (max-width: 1180px) { .scroll { overflow-x: auto; } }
+  footer { color: #b4b4b4; margin: 22px 4px 0; max-width: 75ch; }
+  @media (max-width: 760px) { #grid, .charts { grid-template-columns: minmax(0, 1fr); } .policy canvas { width: 88px; height: 88px; } }
+</style></head><body>
+<header><h1>Agar.io agents, training live</h1><span id="state" role="status">Loading…</span><nav><a href="#all">All agents</a><a href="#games">Games</a><a href="#progress">Progress</a></nav></header>
+<main><section id="all"><h2>All agents</h2><div id="filters" role="group" aria-label="Show"></div>
+<div class="scroll"><table><thead><tr id="heads"></tr></thead><tbody id="rows"><tr><td class="l">Waiting for the first numbers.</td></tr></tbody></table></div>
+<p class="note">Select an agent for its charts. Mass, survival and cells eaten are averages of its last 100 training games. Boss practice won shows bosses beaten/bosses spawned in its last 100 practice fights, or fewer early on. Compare these numbers only between agents facing the same number of opponents: more opponents makes the game harder.</p></section>
+<section id="games"><h2>Games being played now</h2><div id="grid"></div></section>
+<section id="progress" hidden><h2>Progress so far</h2><div class="legend" id="legend"></div>
+<div class="charts"><div class="chart"><h3>Peak mass</h3><p>Largest mass reached, average of the last 100 games</p><canvas role="img" aria-label="Peak mass by training step for each agent"></canvas></div>
+<div class="chart"><h3>Opponent cells eaten</h3><p>Per game, average of the last 100 games</p><canvas role="img" aria-label="Opponent cells eaten by training step for each agent"></canvas></div></div></section>
+<footer>Each agent trains on its own on a computing cluster, learning from 22 games at once. The games above are extra ones, played by each agent's newest copy and shown about a minute late. The glow around an agent bulges towards where it wants to go. The corner shows the same thing in detail: longer bars are directions it is more likely to pick, and the white outline is its recent average. Red cells can eat the agent or one of its pieces, yellow ones are prey, grey ones are about its size, and bright green circles with an outline are viruses. A dashed white ring marks an earlier trained agent: from agents_13 on, 30% of the bots in training play as one.</footer></main>
+<script>
+const COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23', '#9887ef', '#eb6263', '#9c9c9c'];
+const $ = id => document.getElementById(id), views = {};
+const num = (v, d = 0) => v == null ? '—' : v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+const big = v => v == null ? '—' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? Math.round(v / 1e3) + 'k' : num(v);
+const bossWon = a => a.practice == null ? '—' : num(100 * a.practice) + '%' + (a.fights ? ` (${a.fights.join('/')})` : '');   // beaten/spawned
+const STATS = [
+  ['Level', a => a.level.replace(/^\d_/, '').replace(/_/g, ' ')], ['Steps', a => big(a.steps)], ['Steps/s', a => num(a.sps)],
+  ['Peak mass', a => num(a.peak)], ['Survives', a => a.secs == null ? '—' : a.secs + ' s'], ['Cells eaten', a => num(a.eaten, 2)],
+  ['Boss practice won', bossWon],
+];
+function fit(c) {
+  const d = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== Math.round(w * d) || c.height !== Math.round(h * d)) { c.width = Math.round(w * d); c.height = Math.round(h * d); }
+  const g = c.getContext('2d'); g.setTransform(d, 0, 0, d, 0, 0); return [g, w, h];
+}
+const COLOR = (i, n) => n > 8 ? '#338ced' : COLORS[i];   // with more agents than colours, names tell them apart
+const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
+// A soft glow around the blob that bulges towards the directions it is likely to pick.
+// One filled curve through 16 points, eased over time, so it costs next to nothing to draw.
+const DIRS = Array.from({ length: 16 }, (_, i) => [Math.cos(i * Math.PI / 8), Math.sin(i * Math.PI / 8)]);
+function aura(g, glow, probs, dt, x, y, r, color) {
+  let top = 1e-6; for (let i = 0; i < 16; i++) top = Math.max(top, probs[i]);
+  const ease = glow ? 1 - Math.exp(-dt / 220) : 1; glow = glow || new Float32Array(16);
+  for (let i = 0; i < 16; i++) glow[i] += (probs[i] / top - glow[i]) * ease;
+  const reach = Math.max(16, Math.min(r * 0.9, 70)), pts = DIRS.map(([c, s], i) => {
+    const v = (glow[(i + 15) % 16] + 2 * glow[i] + glow[(i + 1) % 16]) / 4, d = r + 3 + reach * v; return [x + c * d, y + s * d]; });
+  const mid = i => [(pts[i % 16][0] + pts[(i + 1) % 16][0]) / 2, (pts[i % 16][1] + pts[(i + 1) % 16][1]) / 2];
+  g.beginPath(); g.moveTo(...mid(15)); for (let i = 0; i < 16; i++) g.quadraticCurveTo(...pts[i], ...mid(i));
+  g.globalAlpha = 0.3; g.fillStyle = color; g.fill(); g.globalAlpha = 1; return glow;
+}
+class View {
+  constructor(a, color) {
+    this.color = color; this.root = document.createElement('article'); this.root.className = 'agent'; this.root.style.setProperty('--c', color);
+    this.root.innerHTML = `<div class="screen"><canvas role="img"></canvas><div class="tag name"><b></b><span></span></div><div class="tag mass"><b>—</b>mass now</div>
+      <div class="tag policy"><canvas role="img" aria-label="Chance of each direction"></canvas></div></div><dl></dl>`;
+    const q = s => this.root.querySelector(s);
+    this.canvas = q('canvas'); this.canvas.setAttribute('aria-label', `${a.name} playing`); q('.name b').textContent = a.name;
+    this.crowd = q('.name span'); this.mass = q('.mass b'); this.rose = q('.policy canvas'); this.dl = q('dl'); this.clips = []; this.at = 0; this.cam = null; this.avg = null; this.glow = null; this.seen = -1;
+  }
+  update(a, id, fps) {
+    this.crowd.textContent = `${a.bots ?? '?'} bots`;
+    this.dl.replaceChildren(...STATS.map(([k, f]) => { const d = document.createElement('div'); d.append(el('dt', k), el('dd', f(a))); return d; }));
+    this.clips.push({ ...a.clip, fps });
+    if (this.clips.length > 3) { this.clips.splice(0, this.clips.length - 2); this.at = 0; this.seen = -1; }  // fell behind
+  }
+  draw(dt) {
+    let c = this.clips[0]; if (!c) return;
+    this.at += dt / 1000 * c.fps;
+    if (this.at >= c.frames.length - 1) {
+      if (this.clips.length > 1) { this.clips.shift(); this.at = 0; this.seen = -1; c = this.clips[0]; }
+      else this.at = c.frames.length - 1;   // wait here for the next minute
+    }
+    const box = this.root.getBoundingClientRect(); if (box.bottom < 0 || box.top > innerHeight) return;   // off screen
+    const i = Math.floor(this.at), t = this.at - i, A = c.frames[i], B = c.frames[Math.min(i + 1, c.frames.length - 1)], same = A[0] === B[0];
+    const mix = (k, n) => {   // cells, moved part of the way to the next frame
+      const a = A[k], b = B[k], out = [], ok = same && a.length === b.length;
+      for (let j = 0; j < a.length; j += n) {
+        const near = ok && Math.hypot(a[j] - b[j], a[j + 1] - b[j + 1]) < 400, m = o => near ? a[j + o] + (b[j + o] - a[j + o]) * t : a[j + o];
+        out.push([m(0), m(1), m(2), a[j + 3]]);
+      }
+      return out;
+    };
+    const me = mix(2, 3), bots = mix(3, 4), boss = mix(4, 3); if (!me.length) return;
+    const [g, W, H] = fit(this.canvas); let cx = 0, cy = 0, sum = 0; for (const p of me) { cx += p[0]; cy += p[1]; sum += p[2]; } cx /= me.length; cy /= me.length;
+    const z = Math.pow(Math.min(1, 64 / sum), 0.4), C = this.cam, e = 1 - Math.pow(0.0006, dt / 1000);
+    if (!C || Math.hypot(C.x - cx, C.y - cy) > 900) this.cam = { x: cx, y: cy, z }; else { C.x += (cx - C.x) * e; C.y += (cy - C.y) * e; C.z += (z - C.z) * e; }
+    const k = Math.max(W / 1920, H / 1080) * this.cam.z, X = x => (x - this.cam.x) * k + W / 2, Y = y => (y - this.cam.y) * k + H / 2, S = 5000;
+    const dot = (x, y, r, fill, line) => { x = X(x); y = Y(y); r = Math.max(1.5, r * k); if (x + r < 0 || x - r > W || y + r < 0 || y - r > H) return;
+      g.beginPath(); g.arc(x, y, r, 0, 7); g.fillStyle = fill; g.fill(); if (line) { g.strokeStyle = line; g.lineWidth = 2; g.stroke(); } };
+    g.fillStyle = '#08090c'; g.fillRect(0, 0, W, H); g.fillStyle = '#10151d'; g.fillRect(X(0), Y(0), S * k, S * k);
+    g.strokeStyle = '#1b2330'; g.lineWidth = 1; g.beginPath(); for (let v = 0; v <= S; v += 250) { g.moveTo(X(v), Y(0)); g.lineTo(X(v), Y(S)); g.moveTo(X(0), Y(v)); g.lineTo(X(S), Y(v)); } g.stroke();
+    for (const f of c.food) if (f[0] === A[0] && f[3] <= i && i < f[4]) dot(f[1], f[2], 15, '#2ea043');
+    const main = me.reduce((a, b) => b[2] > a[2] ? b : a);
+    this.glow = aura(g, this.glow, A[5], dt, X(main[0]), Y(main[1]), main[2] * k, this.color);
+    for (const b of boss) { dot(b[0], b[1], b[2], '#7d3cb5cc', '#c07bff'); g.fillStyle = '#fff'; g.font = '600 14px system-ui'; g.textAlign = 'center'; g.fillText('BOSS', X(b[0]), Y(b[1])); }
+    for (const b of bots.sort((a, b) => a[2] - b[2])) {   // a trained agent has a dashed white ring
+      dot(b[0], b[1], b[2], ['#e3c341d9', '#f85149d9', '#9c9c9cd9'][b[3] % 3]);
+      if (b[3] >= 3) { g.setLineDash([5, 4]); dot(b[0], b[1], b[2], 'transparent', '#efefef'); g.setLineDash([]); } }
+    for (const v of c.viruses[A[0]] || []) dot(v[0], v[1], 100, '#33ff3355', '#33ff33');
+    for (const p of me) dot(p[0], p[1], p[2], this.color, '#fff');
+    if (i !== this.seen) { this.seen = i; this.mass.textContent = num(A[1]); this.shape(A[5].map(v => v / 1000)); }
+  }
+  shape(p) {
+    this.avg = this.avg ? this.avg.map((v, i) => v + (p[i] - v) / 60) : p;
+    const [g, w, h] = fit(this.rose), c = w / 2, R = w / 2 - 3, top = Math.max(...p.slice(0, 16), .01), len = v => R * Math.sqrt(Math.min(v / top, 1)), s = Math.PI / 8;
+    g.clearRect(0, 0, w, h); g.strokeStyle = '#39404c'; g.lineWidth = 1; for (const f of [.5, 1]) { g.beginPath(); g.arc(c, c, R * f, 0, 7); g.stroke(); }
+    g.fillStyle = this.color; for (let i = 0; i < 16; i++) { g.beginPath(); g.moveTo(c, c); g.arc(c, c, len(p[i]), (i - .42) * s, (i + .42) * s); g.fill(); }
+    g.strokeStyle = '#efefef'; g.lineWidth = 1.5; g.beginPath(); for (let i = 0; i <= 16; i++) { const r = len(this.avg[i % 16]); g[i ? 'lineTo' : 'moveTo'](c + r * Math.cos(i * s), c + r * Math.sin(i * s)); } g.stroke();
+  }
+}
+
+let data = null, lastId = 0, picked = 0;
+function charts() {
+  if (!data?.agents.length) return;
+  const maxX = Math.max(...data.agents.flatMap(a => a.history.map(p => p[0])), 1);
+  document.querySelectorAll('#progress canvas').forEach((c, j) => {
+    const [g, W, H] = fit(c), col = j + 1, top = Math.max(...data.agents.flatMap(a => a.history.map(p => p[col])), .01);
+    const step = [1, 2, 2.5, 5, 10].map(m => m * 10 ** Math.floor(Math.log10(top / 4))).find(s => top / s <= 5) || top / 4, yMax = Math.ceil(top / step) * step;
+    const L = 40, B = 22, X = v => L + v / maxX * (W - L - 10), Y = v => 8 + (1 - v / yMax) * (H - B - 8);
+    g.clearRect(0, 0, W, H); g.font = '11px system-ui'; g.fillStyle = '#b4b4b4'; g.strokeStyle = '#272c35'; g.lineWidth = 1; g.textAlign = 'right';
+    for (let v = 0; v <= yMax + step / 9; v += step) { g.beginPath(); g.moveTo(L, Y(v)); g.lineTo(W - 10, Y(v)); g.stroke(); g.fillText(num(v, step < 1 ? (step < .1 ? 2 : 1) : 0), L - 7, Y(v) + 4); }
+    g.textAlign = 'center'; for (let i = 0; i <= 4; i++) g.fillText(i ? big(maxX * i / 4) : '0', Math.min(X(maxX * i / 4), W - 22), H - 5);
+    const n = data.agents.length, order = data.agents.map((a, i) => [a, i]); if (n > 8) order.sort((a, b) => (a[1] === picked) - (b[1] === picked));
+    order.forEach(([a, i]) => { g.strokeStyle = n > 8 && i !== picked ? '#4a515e' : COLOR(i, n); g.lineWidth = 2; g.lineJoin = 'round'; g.beginPath(); a.history.forEach((p, n) => g[n ? 'lineTo' : 'moveTo'](X(p[0]), Y(p[col]))); g.stroke(); });
+  });
+}
+function legend() {   // more than 8 agents: pick one to colour, the rest stay grey
+  const n = data.agents.length; picked = Math.min(picked, n - 1);
+  $('legend').replaceChildren(...data.agents.map((a, i) => {
+    const s = el(n > 8 ? 'button' : 'span', ''), t = el('span', a.name); t.style.setProperty('--c', n > 8 && i !== picked ? '#4a515e' : COLOR(i, n));
+    if (n > 8) { s.setAttribute('aria-pressed', i === picked); s.onclick = () => { picked = i; legend(); charts(); $('legend').children[i].focus(); }; }
+    s.append(t); return n > 8 ? s : t; }));
+}
+
+// The table of every agent
+const ago = v => v < 120 ? Math.max(0, Math.round(v)) + ' s ago' : v < 7200 ? Math.round(v / 60) + ' min ago' : v < 172800 ? Math.round(v / 3600) + ' h ago' : Math.round(v / 86400) + ' days ago';
+const STATE = { live: ['Training', 'on', 0], starting: ['Starting', 'wait', 1], waiting: ['In queue', 'wait', 2], finished: ['Finished', 'off', 3], stopped: ['Stopped', 'off', 4] };
+const levelOf = a => a.level ? a.level.replace(/^\d_/, '').replace(/_/g, ' ') : null;
+const COLS = [   // title, value to sort by, text, left-aligned
+  ['Agent', a => a.name, a => a.name, 1], ['Status', a => STATE[a.status][2], a => STATE[a.status][0], 1],
+  ['Level', a => a.level, a => levelOf(a) ?? '—', 1], ['Opponents', a => a.bots == null ? null : parseInt(a.bots), a => a.bots ?? '—'],
+  ['Steps', a => a.steps || null, a => a.steps ? big(a.steps) : '—'], ['Steps/s', a => a.sps, a => num(a.sps)],
+  ['Peak mass', a => a.peak, a => num(a.peak)], ['Best, any level', a => a.best, a => num(a.best)], ['Peak mass trend', null, null, 1],
+  ['Survives', a => a.secs, a => a.secs == null ? '—' : a.secs + ' s'], ['Cells eaten', a => a.eaten, a => num(a.eaten, 2)],
+  ['Split hits', a => a.hits, a => a.hits == null ? '—' : num(100 * a.hits, 1) + '%'], ['Boss practice won', a => a.practice, bossWon], ['Last update', a => a.logged, a => a.logged ? ago(Date.now() / 1000 - a.logged) : '—'],
+];
+const FILTERS = [['All', () => true], ['Training', a => a.status === 'live' || a.status === 'starting'], ['In queue', a => a.status === 'waiting'], ['Ended', a => a.status === 'finished' || a.status === 'stopped']];
+const MORE = [['Games at once', a => num(a.games)], ['Splits per game', a => num(a.splits, 2)], ['Average reward', a => num(a.reward, 1)], ['Randomness (entropy)', a => num(a.entropy, 2)],
+  ['Time left', a => a.ends && a.status === 'live' ? num(Math.max(0, a.ends - Date.now() / 1000) / 3600, 1) + ' h' : '—'], ['Trains on', a => a.cluster ? 'Cluster' : 'Mac']];
+let table = null, sortBy = 1, down = false, filter = 0; const open = new Set();
+function spark(h) {
+  const td = el('td', ''); td.className = 'l'; if (h.length < 2) { td.textContent = '—'; return td; }
+  const top = Math.max(...h.map(p => p[1]), 1), x0 = h[0][0], w = h.at(-1)[0] - x0 || 1;
+  td.innerHTML = `<svg viewBox="0 0 96 24" aria-hidden="true"><polyline fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" points="${h.map(p => `${((p[0] - x0) / w * 92 + 2).toFixed(1)},${(22 - p[1] / top * 20).toFixed(1)}`).join(' ')}"/></svg>`;
+  return td;
+}
+function line(c, h, col, d, at) {   // one agent's chart, with the value under the pointer
+  const [g, W, H] = fit(c), top = Math.max(...h.map(p => p[col]), .01), maxX = h.at(-1)[0] || 1;
+  const step = [1, 2, 2.5, 5, 10].map(m => m * 10 ** Math.floor(Math.log10(top / 4))).find(s => top / s <= 5), yMax = Math.ceil(top / step) * step;
+  const L = 40, X = v => L + v / maxX * (W - L - 12), Y = v => 8 + (1 - v / yMax) * (H - 30);
+  g.clearRect(0, 0, W, H); g.font = '11px system-ui'; g.fillStyle = '#b4b4b4'; g.strokeStyle = '#272c35'; g.lineWidth = 1; g.textAlign = 'right';
+  for (let v = 0; v <= yMax + step / 9; v += step) { g.beginPath(); g.moveTo(L, Y(v)); g.lineTo(W - 12, Y(v)); g.stroke(); g.fillText(num(v, step < 1 ? (step < .1 ? 2 : 1) : 0), L - 7, Y(v) + 4); }
+  g.textAlign = 'center'; for (let i = 0; i <= 4; i++) g.fillText(i ? big(maxX * i / 4) : '0', Math.min(X(maxX * i / 4), W - 22), H - 5);
+  g.strokeStyle = '#338ced'; g.lineWidth = 2; g.lineJoin = 'round'; g.beginPath(); h.forEach((p, n) => g[n ? 'lineTo' : 'moveTo'](X(p[0]), Y(p[col]))); g.stroke();
+  if (at == null) return;
+  const p = h.reduce((a, b) => Math.abs(X(b[0]) - at) < Math.abs(X(a[0]) - at) ? b : a), x = X(p[0]), text = `${num(p[col], d)} at ${big(p[0])} steps`;
+  g.strokeStyle = '#6b7280'; g.lineWidth = 1; g.beginPath(); g.moveTo(x, 8); g.lineTo(x, H - 22); g.stroke(); g.beginPath(); g.arc(x, Y(p[col]), 4, 0, 7); g.fillStyle = '#338ced'; g.fill();
+  const w = g.measureText(text).width + 14, l = Math.min(Math.max(x - w / 2, L), W - w); g.fillStyle = '#262c37'; g.fillRect(l, 8, w, 20); g.fillStyle = '#efefef'; g.textAlign = 'left'; g.fillText(text, l + 7, 22);
+}
+function details(a) {
+  const tr = el('tr', ''), td = el('td', ''), box = el('div', ''), dl = el('dl', ''); td.className = 'more'; td.colSpan = COLS.length; tr.append(td); td.append(box); box.append(dl);
+  dl.append(...MORE.map(([k, f]) => { const d = el('div', ''); d.append(el('dt', k), el('dd', f(a))); return d; }));
+  if (a.history.length < 2) { box.append(el('p', 'No chart yet: too few finished games were logged.')); return tr; }
+  const wrap = el('div', ''); wrap.className = 'charts'; box.append(wrap);
+  [['Peak mass', 1, 0], ['Opponent cells eaten per game', 2, 2]].forEach(([title, col, d]) => {
+    const f = el('div', ''), c = el('canvas', ''); f.className = 'chart'; f.append(el('h3', title), c); wrap.append(f);
+    c.setAttribute('role', 'img'); c.setAttribute('aria-label', `${title} of ${a.name} by training step`);
+    c.redraw = at => line(c, a.history, col, d, at); c.onpointermove = e => c.redraw(e.offsetX); c.onpointerleave = () => c.redraw();
+  });
+  return tr;
+}
+function rows() {
+  if (!table) return;
+  const focus = document.activeElement?.dataset?.key, agents = table.agents;
+  $('filters').replaceChildren(...FILTERS.map(([name, f], i) => { const b = el('button', `${name} ${agents.filter(f).length}`); b.dataset.key = 'f' + i; b.setAttribute('aria-pressed', i === filter); b.onclick = () => { filter = i; rows(); }; return b; }));
+  $('heads').replaceChildren(...COLS.map(([name, value, , left], i) => {
+    const th = el('th', ''), b = el(value ? 'button' : 'span', name); th.scope = 'col'; if (left) th.className = 'l'; th.append(b);
+    if (i === sortBy) th.setAttribute('aria-sort', down ? 'descending' : 'ascending');
+    if (value) { b.dataset.key = 'h' + i; b.onclick = () => { down = i === sortBy ? !down : !left; sortBy = i; rows(); }; } return th; }));
+  const value = COLS[sortBy][1], natural = (a, b) => String(a).localeCompare(String(b), 'en', { numeric: true });
+  const list = agents.filter(FILTERS[filter][1]).sort((a, b) => {
+    const x = value(a), y = value(b); if (x == null || y == null) return (x == null) - (y == null);   // blanks last
+    return (typeof x === 'number' ? x - y : natural(x, y)) * (down ? -1 : 1) || (a.status === 'live' ? natural(a.name, b.name) : 0); });
+  $('rows').replaceChildren(...list.flatMap(a => {
+    const tr = el('tr', ''), shown = open.has(a.id); tr.className = 'row';
+    tr.append(...COLS.map(([, , text, left], i) => {
+      if (!text) return spark(a.history);
+      if (!i) { const th = el('th', ''), b = el('button', a.name); th.scope = 'row'; th.className = 'l'; b.dataset.key = a.id; b.setAttribute('aria-expanded', shown); th.append(b); return th; }
+      const td = el('td', ''); if (left) td.className = 'l';
+      if (i === 1) { const s = el('span', text(a)); s.className = 'st ' + STATE[a.status][1]; td.append(s); } else td.textContent = text(a);
+      return td; }));
+    tr.onclick = () => { if (!open.delete(a.id)) open.add(a.id); rows(); };
+    return shown ? [tr, details(a)] : [tr]; }));
+  if (!list.length) { const td = el('td', 'No agents here right now.'); td.className = 'l'; td.colSpan = COLS.length; const tr = el('tr', ''); tr.append(td); $('rows').append(tr); }
+  document.querySelectorAll('#rows canvas').forEach(c => c.redraw());
+  if (focus) document.querySelector(`[data-key="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
+}
+async function refreshTable() {
+  try { const r = await fetch('/api/live?part=stats'); if (!r.ok) throw new Error(r.status); const d = await r.json(); if (d.agents.length && d.time !== table?.time) { table = d; rows(); } } catch (err) { console.warn(err); }
+}
+function status() {
+  const s = $('state'); if (!data?.agents.length) { s.textContent = 'Waiting for the first games. This page updates by itself.'; s.className = ''; return; }
+  const now = Date.now() / 1000, age = now - data.time, logged = now - Math.max(...data.agents.map(a => a.logged)), ends = Math.max(...data.agents.map(a => a.ends || 0));
+  const done = ends && now > ends, live = age < 240 && logged < 900 && !done;
+  s.className = live ? 'live' : 'old';
+  s.textContent = done ? 'Training time is up. These are the last models.' : live ? `Training. Newest numbers ${ago(logged)}` + (ends ? `, about ${((ends - now) / 3600).toFixed(1)} h left` : '') : `No fresh numbers: last ones ${ago(Math.max(age, logged))}`;
+}
+async function refresh() {
+  try {
+    const r = await fetch('/api/live'); if (!r.ok) throw new Error(r.status); const d = await r.json();
+    if (d.agents.length && d.id !== lastId) {
+      data = d; lastId = d.id;
+      d.agents.forEach((a, i) => { if (!views[a.name]) { views[a.name] = new View(a, COLOR(i, d.agents.length)); $('grid').append(views[a.name].root); } views[a.name].update(a, d.id, d.fps); });
+      for (const n in views) if (!d.agents.some(a => a.name === n)) { views[n].root.remove(); delete views[n]; }
+      $('progress').hidden = false; legend(); charts();
+    }
+  } catch (err) { console.warn(err); }
+  status();
+}
+// Ask again when the next recording is due (one a minute), and not at all in a hidden tab.
+let timer; async function poll() {
+  clearTimeout(timer); if (document.hidden) return; await Promise.all([refresh(), refreshTable()]);
+  const due = (data?.time || 0) + 66 - Date.now() / 1000; clearTimeout(timer); timer = setTimeout(poll, 1000 * Math.min(60, Math.max(15, due)));
+}
+poll(); document.addEventListener('visibilitychange', poll); setInterval(status, 1000); addEventListener('resize', () => { charts(); document.querySelectorAll('#rows canvas').forEach(c => c.redraw()); });
+let before = null; (function loop(now) { if (now) { const dt = Math.min(now - (before ?? now), 250); before = now; for (const n in views) views[n].draw(dt); } requestAnimationFrame(loop); })();
+</script></body></html>

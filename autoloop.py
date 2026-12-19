@@ -37,7 +37,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
 sys.path.insert(0, str(Path(__file__).parent))
-from src.env.agario_sim import OBS_DIM, N_ACTIONS, N_DIR, DIR_VECTORS
+from src.env.agario_sim import OBS_DIM, N_ACTIONS, N_DIR, DIR_VECTORS, Trail
 from src.env.agario_real import _INJECT_JS, _state_to_obs
 from src.agents.ppo import PPOAgent
 
@@ -51,11 +51,11 @@ LOG_FILE = Path("logs/autoloop.jsonl")
 
 # ── Difficulty tiers ──────────────────────────────────────────────────────────
 TIERS = [
-    dict(label="Easy",      num_bots=5,  num_food=500, map_size=3000, max_steps=2000),
-    dict(label="Normal",    num_bots=8,  num_food=400, map_size=3000, max_steps=2500),
-    dict(label="Hard",      num_bots=12, num_food=350, map_size=2800, max_steps=3000),
-    dict(label="Very Hard", num_bots=16, num_food=300, map_size=2500, max_steps=3000),
-    dict(label="Extreme",   num_bots=20, num_food=250, map_size=2000, max_steps=3000),
+    dict(label="Easy",      num_bots=6,  num_food=650, map_size=5000, max_steps=2000),
+    dict(label="Normal",    num_bots=10,  num_food=500, map_size=5000, max_steps=2500),
+    dict(label="Hard",      num_bots=14, num_food=500, map_size=5000, max_steps=3000),
+    dict(label="Very Hard", num_bots=18, num_food=450, map_size=5000, max_steps=3000),
+    dict(label="Extreme",   num_bots=24, num_food=400, map_size=5000, max_steps=3000),
 ]
 INSTANT_DEATH = 150
 STRUGGLING    = 400
@@ -181,6 +181,7 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
     step = 0
     peak_mass = 10.0
     prev_mass = 10.0
+    trail = Trail()
     dead_frames = 0
     if live_stats is not None:
         live_stats["peak_mass"] = peak_mass
@@ -346,7 +347,8 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
                 continue
 
             # Choose action — use greedy (argmax) for clean decisive movement
-            obs = _state_to_obs(state, prev_mass)
+            obs = _state_to_obs(state, prev_mass, trail,
+                                old_sight=agent.trained_inputs < OBS_DIM)
             obs_t = torch.tensor(obs, dtype=torch.float32).unsqueeze(0)
             with torch.no_grad():
                 action = int(agent.act_greedy(obs_t)[0])
@@ -355,6 +357,7 @@ async def eval_episode(browser, agent, ep_num: int, cycle: int,
             try:
                 if action < N_DIR:
                     dx, dy = DIR_VECTORS[action]
+                    trail.add(dx, dy)
                     # Target is 200px from centre (smaller = more precise control)
                     target_x = W / 2 + dx * 200
                     target_y = H / 2 + dy * 200
@@ -513,15 +516,16 @@ async def run_eval(model_path: str, n_episodes: int, cycle: int) -> dict:
 # ── Tier picker ───────────────────────────────────────────────────────────────
 
 def pick_tier(stats: dict, current_tier: int) -> tuple[int, str]:
+    """Make training easier when the agent is dying, harder when it does well."""
     s, m = stats["avg_steps"], stats["avg_mass"]
     if s < INSTANT_DEATH:
-        t = min(current_tier + 2, len(TIERS) - 1)
+        t = max(current_tier - 2, 0)
         reason = f"dying instantly ({s:.0f} steps) → tier {t} ({TIERS[t]['label']})"
     elif s < STRUGGLING:
-        t = min(current_tier + 1, len(TIERS) - 1)
+        t = max(current_tier - 1, 0)
         reason = f"struggling ({s:.0f} steps) → tier {t} ({TIERS[t]['label']})"
     elif s >= GOOD and m >= MASS_GOOD:
-        t = max(current_tier - 1, 0)
+        t = min(current_tier + 1, len(TIERS) - 1)
         reason = f"doing well ({s:.0f} steps, mass {m:.1f}) → tier {t} ({TIERS[t]['label']})"
     else:
         t = current_tier
@@ -574,7 +578,7 @@ async def run_training(tier: int, train_steps: int, model_path: str, cycle: int,
     })
 
     cmd = [
-        sys.executable, "train.py",
+        sys.executable, "train.py", "--no-viewer",
         "--resume",      model_path,
         "--total-steps", str(train_steps),
         "--num-bots",    str(cfg["num_bots"]),

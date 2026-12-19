@@ -26,7 +26,8 @@ import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
 
-from .agario_sim import OBS_DIM, N_ACTIONS, N_DIR, DIR_VECTORS, N_FOOD_OBS, N_THREAT_OBS, N_TARGET_OBS
+from .agario_sim import OBS_DIM, N_ACTIONS, N_DIR, DIR_VECTORS, N_FOOD_OBS, N_THREAT_OBS, N_TARGET_OBS, N_VIRUS_OBS, VIRUS_MASS, Trail, \
+    camera_zoom, view_half_size
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -239,10 +240,12 @@ def _screenshot_to_state(png_bytes: bytes, prev_mass_est: float = 10.0):
     }
 
 
-def _state_to_obs(state: dict, prev_mass: float = 10.0) -> np.ndarray:
+def _state_to_obs(state: dict, prev_mass: float = 10.0,
+                  trail: Optional[Trail] = None, old_sight: bool = False) -> np.ndarray:
     """
     Convert extracted game state (from JS or CV) into the standard feature vector
     that the trained PPO agent expects (same format as agario_sim.py).
+    old_sight is for models trained before sight followed the screen.
     """
     obs = np.zeros(OBS_DIM, dtype=np.float32)
     idx = 0
@@ -269,7 +272,26 @@ def _state_to_obs(state: dict, prev_mass: float = 10.0) -> np.ndarray:
     # Use screen dimensions or default
     W = state.get("width", 1920)
     H = state.get("height", 1080)
-    view_range = min(W, H) / 2.0
+    if old_sight:
+        view_range = min(W, H) / 2.0
+    else:
+        # What the simulator shows the policy: the whole screen, in half screen widths
+        radius_sum = sum(pc.get("r", 10) for pc in pcs)
+        if state.get("source") == "cv":  # screen pixels: undo the zoom to find the real radius
+            radius_sum = max(radius_sum * 1920.0 / W, 1.0)
+            zoom = 1.0 if radius_sum <= 64 else (64.0 / (radius_sum / 64 ** 0.4) ** (1 / 0.6)) ** 0.4
+            view_range, half_h = W / 2.0, H / 2.0
+        else:                            # game units
+            zoom = min(1.0, 64.0 / max(radius_sum, 1.0)) ** 0.4
+            view_range, half_h = view_half_size(zoom)
+
+        def on_screen(e, r):
+            return abs(e["x"] - cx) - r <= view_range and abs(e["y"] - cy) - r <= half_h
+
+        state = {**state,
+                 "food": [f for f in state.get("food", []) if on_screen(f, 0)],
+                 "enemies": [e for e in state.get("enemies", []) if on_screen(e, e.get("r", 10))],
+                 "viruses": [v for v in state.get("viruses", []) if on_screen(v, v.get("r", 100))]}
 
     # Own mass
     obs[idx] = float(np.clip(math.log(total_mass + 1) / math.log(5001), 0, 1))
@@ -280,6 +302,8 @@ def _state_to_obs(state: dict, prev_mass: float = 10.0) -> np.ndarray:
     obs[idx + 1] = float(np.clip((W - cx) / view_range, 0, 1))
     obs[idx + 2] = float(np.clip((H - cy) / view_range, 0, 1))
     obs[idx + 3] = float(np.clip(cx / view_range, 0, 1))
+    if not old_sight:
+        obs[idx:idx + 4] = 1.0  # the page doesn't report the map edge: show none nearby
     idx += 4
 
     # Nearest food
@@ -297,15 +321,17 @@ def _state_to_obs(state: dict, prev_mass: float = 10.0) -> np.ndarray:
     idx += N_FOOD_OBS * 3
 
     # Classify enemies
+    # Cells eat cells, so compare with our biggest and smallest piece, as the simulator does
     threats, targets = [], []
+    areas = [pc.get("r", 10) ** 2 for pc in pcs]
+    big, small = (max(total_mass * a / max(sum(areas), 1e-6), 1e-6) for a in (max(areas), min(areas)))
     for e in state.get("enemies", []):
         em = math.pow(e.get("r", 10) / 10.0, 2)
-        ratio = em / total_mass
         dist = math.hypot(e["x"] - cx, e["y"] - cy)
-        if ratio > 1.1:
-            threats.append((dist, e["x"] - cx, e["y"] - cy, ratio))
-        elif ratio < 0.9:
-            targets.append((dist, e["x"] - cx, e["y"] - cy, ratio))
+        if em > small * 1.1:
+            threats.append((dist, e["x"] - cx, e["y"] - cy, em / small))
+        if big > em * 1.1:
+            targets.append((dist, e["x"] - cx, e["y"] - cy, em / big))
 
     threats.sort()
     targets.sort()
@@ -320,6 +346,29 @@ def _state_to_obs(state: dict, prev_mass: float = 10.0) -> np.ndarray:
         obs[idx + i * 3] = float(np.clip(dx / view_range, -1, 1))
         obs[idx + i * 3 + 1] = float(np.clip(dy / view_range, -1, 1))
         obs[idx + i * 3 + 2] = float(np.clip(ratio, 0, 1))
+    idx += N_TARGET_OBS * 3
+
+    # Viruses (only the JS hook reports them; the screenshot fallback finds none)
+    biggest = max((pc.get("r", 10) / 10.0) ** 2 for pc in pcs)
+    viruses = sorted(state.get("viruses", []),
+                     key=lambda v: math.hypot(v["x"] - cx, v["y"] - cy))
+    for i, v in enumerate(viruses[:N_VIRUS_OBS]):
+        obs[idx + i * 3] = float(np.clip((v["x"] - cx) / view_range, -1, 1))
+        obs[idx + i * 3 + 1] = float(np.clip((v["y"] - cy) / view_range, -1, 1))
+        obs[idx + i * 3 + 2] = float(np.clip(biggest / VIRUS_MASS / 2.66, 0, 1))
+    idx += N_VIRUS_OBS * 3
+
+    # Recent headings, from the actions taken (the page doesn't report our velocity)
+    if trail is not None:
+        obs[idx:idx + 4] = trail.obs()
+    idx += 4
+
+    if not old_sight:
+        for f in state["food"]:
+            turn = math.atan2(f["y"] - cy, f["x"] - cx) / (2 * math.pi) * N_DIR
+            obs[idx + round(turn) % N_DIR] += 1 / 15.0
+        obs[idx:idx + N_DIR] = np.minimum(obs[idx:idx + N_DIR], 1.0)
+        obs[idx + N_DIR] = zoom
 
     return obs
 
@@ -371,7 +420,9 @@ class AgarIORealEnv(gym.Env):
 
         self._step_count = 0
         self._last_state: Optional[dict] = None
+        self.old_sight = False  # set True for models trained with the old sight
         self._prev_mass: float = 10.0
+        self._trail = Trail()
         self._died: bool = False
 
     # ------------------------------------------------------------------
@@ -382,6 +433,7 @@ class AgarIORealEnv(gym.Env):
         super().reset(seed=seed)
         self._step_count = 0
         self._prev_mass = 10.0
+        self._trail = Trail()
         self._died = False
 
         if self._loop is None:
@@ -394,6 +446,8 @@ class AgarIORealEnv(gym.Env):
     def step(self, action: int):
         self._step_count += 1
         self._loop.run_until_complete(self._async_step(action))
+        if action < N_DIR:
+            self._trail.add(*DIR_VECTORS[action])
         obs = self._get_obs()
         reward = self._compute_reward()
         terminated = self._died
@@ -547,7 +601,7 @@ class AgarIORealEnv(gym.Env):
     def _get_obs(self) -> np.ndarray:
         if self._last_state is None:
             return np.zeros(OBS_DIM, dtype=np.float32)
-        return _state_to_obs(self._last_state, self._prev_mass)
+        return _state_to_obs(self._last_state, self._prev_mass, self._trail, self.old_sight)
 
     def _get_player_mass(self) -> float:
         if self._last_state is None:

@@ -89,6 +89,7 @@ def main():
         max_steps=args.max_steps,
         nickname=args.nickname,
     )
+    env.old_sight = agent.trained_inputs < OBS_DIM
 
     ep = 0
     try:
